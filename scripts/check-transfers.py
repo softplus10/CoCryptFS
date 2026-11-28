@@ -39,7 +39,7 @@ log = open(work/'client.log', 'ab')
 
 def start():
     global proc
-    proc = subprocess.Popen([binary, 'mount-s3', str(mount), *common,
+    proc = subprocess.Popen([binary, 'mount', str(mount), *common,
                              '--cache-dir', str(cache), '--spool-mib',
                              str(max(4096, a.large_mib*2))], stdout=log, stderr=log)
     for _ in range(600):

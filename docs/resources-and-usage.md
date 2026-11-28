@@ -4,7 +4,7 @@ Resource accounting is local to each `Volume`/mount. No inode scan, shared S3
 counter or extra remote commit is needed to allocate a buffer or stage a write.
 Different mounts have independent budgets; these options are not a volume quota.
 
-| mount-s3 option | Default | Scope |
+| mount option | Default | Scope |
 | --- | --- | --- |
 | `--memory-mib` | 512 | Managed data buffers and estimated inode/index working metadata |
 | `--spool-mib` | 4096 | Resident anonymous spool ranges across all files |

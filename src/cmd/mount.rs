@@ -1,0 +1,110 @@
+use std::{path::PathBuf, time::Duration};
+
+use clap::Args as ClapArgs;
+use cocryptfs::storage::s3::ConnectionError;
+use fuser::{Config, MountOption};
+
+use super::{
+    args::{VolumeArgs, connection},
+    password_input,
+};
+use crate::handlers;
+
+#[derive(ClapArgs)]
+pub(super) struct Args {
+    mountpoint: PathBuf,
+    #[command(flatten)]
+    volume: VolumeArgs,
+    /// Private local directory for anonymous plaintext staging files.
+    #[arg(long)]
+    cache_dir: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    threads: usize,
+    /// Poll metadata for open snapshots without changing their content.
+    #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u64).range(1..))]
+    inode_poll_seconds: u64,
+    /// Permit other local users; kernel uid/gid/mode checks remain enabled.
+    #[arg(long)]
+    allow_other: bool,
+    #[arg(long, default_value_t = 512)]
+    memory_mib: u64,
+    #[arg(long, default_value_t = 4096)]
+    spool_mib: u64,
+    #[arg(long, default_value_t = 64)]
+    s3_requests: usize,
+    #[arg(long, default_value_t = 65_536)]
+    max_cached_inodes: usize,
+}
+
+pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
+    let Args {
+        mountpoint,
+        volume: args,
+        cache_dir,
+        threads,
+        inode_poll_seconds,
+        allow_other,
+        memory_mib,
+        spool_mib,
+        s3_requests,
+        max_cached_inodes,
+    } = args;
+    if threads == 0 || threads > 64 {
+        return Err("threads must be 1..64".into());
+    }
+    if args.create_bucket {
+        return Err("--create-bucket is only valid with format".into());
+    }
+    let mountpoint = mountpoint.canonicalize()?;
+    if !mountpoint.is_dir() || std::fs::read_dir(&mountpoint)?.next().is_some() {
+        return Err("mountpoint must be an existing empty directory".into());
+    }
+    std::fs::create_dir_all(&cache_dir)?;
+    let cache = cache_dir.canonicalize()?;
+    if cache.starts_with(&mountpoint) {
+        return Err("cache directory must be outside mountpoint".into());
+    }
+    let runtime = tokio::runtime::Runtime::new()?;
+    let volume = runtime.block_on(cocryptfs::volume::Volume::open(
+        connection(args.s3)?.with_request_limit(s3_requests)?,
+        args.prefix,
+        &password_input::read(args.password_file.as_deref(), "Volume password: ", false)?,
+        args.chunk_size,
+        args.parallelism,
+    ))?;
+    volume
+        .resources
+        .configure(cocryptfs::volume::resources::Limits {
+            memory_bytes: memory_mib
+                .checked_mul(1024 * 1024)
+                .ok_or("memory limit overflow")?,
+            spool_bytes: spool_mib
+                .checked_mul(1024 * 1024)
+                .ok_or("spool limit overflow")?,
+        })?;
+    let filesystem = handlers::S3Filesystem::new(
+        volume,
+        runtime,
+        cache,
+        Duration::from_secs(inode_poll_seconds),
+    );
+    filesystem.set_node_limit(max_cached_inodes)?;
+    let mut config = Config::default();
+    config.n_threads = Some(threads);
+    if allow_other {
+        config.acl = fuser::SessionACL::All;
+    }
+    config.mount_options = vec![
+        MountOption::FSName("cocryptfs-s3".into()),
+        MountOption::Subtype("cocryptfs".into()),
+        MountOption::RW,
+        MountOption::NoAtime,
+        MountOption::DefaultPermissions,
+        MountOption::NoDev,
+        MountOption::NoSuid,
+    ];
+    let writeback = filesystem.writeback_status();
+    fuser::mount(filesystem, mountpoint, &config)?;
+    writeback.shutdown_result()?;
+    Ok(())
+}

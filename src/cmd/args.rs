@@ -1,0 +1,50 @@
+use std::{path::PathBuf, time::Duration};
+
+use clap::Args;
+use cocryptfs::storage::s3::{Connection, ConnectionConfig, ConnectionError};
+
+#[derive(Args)]
+pub(super) struct S3Args {
+    #[arg(long, env = "S3_BUCKET")]
+    pub(super) bucket: String,
+    /// Signing region; use auto for Cloudflare R2.
+    #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
+    pub(super) region: String,
+    /// S3-compatible base URL; omitted for the standard AWS S3 regional endpoint.
+    #[arg(long, env = "S3_ENDPOINT_URL")]
+    pub(super) endpoint_url: Option<String>,
+    /// Address buckets as endpoint/bucket instead of bucket.endpoint.
+    #[arg(long, env = "S3_FORCE_PATH_STYLE", default_value_t = false)]
+    pub(super) force_path_style: bool,
+    /// Per-S3-operation deadline, including SDK retries (not the whole transfer).
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(super) timeout_seconds: u64,
+}
+
+#[derive(Args)]
+pub(super) struct VolumeArgs {
+    #[command(flatten)]
+    pub(super) s3: S3Args,
+    #[arg(long, default_value = "cocryptfs/")]
+    pub(super) prefix: String,
+    /// Password file; omit for hidden terminal input. A trailing LF/CRLF is removed.
+    #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
+    pub(super) password_file: Option<PathBuf>,
+    /// Writer policy, not a persisted per-file maximum.
+    #[arg(long, default_value_t=8*1024*1024)]
+    pub(super) chunk_size: usize,
+    #[arg(long, default_value_t = 8)]
+    pub(super) parallelism: usize,
+    /// Test/development setup only: explicitly create a missing bucket at format.
+    #[arg(long)]
+    pub(super) create_bucket: bool,
+}
+pub(super) fn connection(args: S3Args) -> Result<Connection, ConnectionError> {
+    Connection::new(ConnectionConfig {
+        bucket: args.bucket,
+        region: args.region,
+        endpoint_url: args.endpoint_url,
+        force_path_style: args.force_path_style,
+        timeout: Duration::from_secs(args.timeout_seconds),
+    })
+}

@@ -1,7 +1,7 @@
 # Experimental S3/FUSE volume
 
-The `format` and `mount-s3` commands connect the existing encrypted header,
-inode and compact chunk formats to real S3 object operations. `mount` retains the
+The `format` and `mount` commands connect the existing encrypted header,
+inode and compact chunk formats to real S3 object operations. `mount_test` retains the
 old read-only development scaffold. This is a filesystem prototype, not a full
 POSIX implementation or a production NAS.
 
@@ -31,7 +31,7 @@ Configure `S3_BUCKET`, `S3_ENDPOINT_URL`, `S3_REGION`, `S3_FORCE_PATH_STYLE` as 
 `s3 check`. A prefix names one volume and must end with `/`.
 
 Omit `--password-file` for hidden input on the controlling terminal. `format`
-asks for the new password twice; `mount-s3` and `gc` ask once. `change-password`
+asks for the new password twice; `mount` and `gc` ask once. `change-password`
 asks for the current password and asks for the new password twice, unless the
 respective `--password-file`/`--new-password-file` is supplied. `COCRYPTFS_PASSWORD_FILE`
 also selects file input. A process with no controlling terminal must supply the
@@ -42,7 +42,7 @@ file options; redirected stdin is not used for password input.
 cargo build --release --locked
 target/release/cocryptfs format --password-file /private/password --prefix test/
 mkdir -p /tmp/cocryptfs-mount /private/cocryptfs-cache
-target/release/cocryptfs mount-s3 /tmp/cocryptfs-mount \
+target/release/cocryptfs mount /tmp/cocryptfs-mount \
   --password-file /private/password --prefix test/ \
   --cache-dir /private/cocryptfs-cache
 # In another terminal: write files, fsync, read them, then unmount.
@@ -51,7 +51,7 @@ fusermount3 -u /tmp/cocryptfs-mount
 
 `format` refuses an existing header and never overwrites a volume. The optional
 `--create-bucket` flag explicitly creates a bucket for test/development setup;
-it is not accepted by `mount-s3`. It uses the simple CreateBucket request suitable
+it is not accepted by `mount`. It uses the simple CreateBucket request suitable
 for MinIO/us-east-1, not AWS location-constraint provisioning in other regions.
 Mounting unlocks the first keyslot. A password file is interpreted as bytes with
 one trailing LF and optional preceding CR removed; empty passwords are rejected.

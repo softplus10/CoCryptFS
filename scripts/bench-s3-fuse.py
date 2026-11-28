@@ -28,7 +28,7 @@ def start(i):
     mount=root/f'mount-{i}';cache=root/f'cache-{i}';mount.mkdir(exist_ok=True);cache.mkdir(exist_ok=True)
     log=open(root/f'client-{i}.log','ab');logs.append(log)
     options=['--inode-poll-seconds','1','--spool-mib',str(max(4096,2*a.large_mib,2*a.parallel_mib) if a.benchmark else 4096)]+(['--allow-other'] if os.geteuid()==0 else [])
-    proc=subprocess.Popen([binary,'mount-s3',str(mount),*common,'--cache-dir',str(cache),*options],stdout=log,stderr=log)
+    proc=subprocess.Popen([binary,'mount',str(mount),*common,'--cache-dir',str(cache),*options],stdout=log,stderr=log)
     processes[i]=proc
     for _ in range(400):
         if os.path.ismount(mount):return mount
@@ -359,7 +359,7 @@ try:
     subprocess.run([binary,'change-password','--prefix',prefix,'--password-file',password,'--new-password-file',str(changed_password)],check=True)
     assert (mounts[0]/'nested'/'small').read_bytes()==b'hello'
     stop(2)
-    rejected=subprocess.run([binary,'mount-s3',str(mounts[2]),*common,'--cache-dir',str(root/'cache-2')],capture_output=True,timeout=30)
+    rejected=subprocess.run([binary,'mount',str(mounts[2]),*common,'--cache-dir',str(root/'cache-2')],capture_output=True,timeout=30)
     assert rejected.returncode!=0 and not os.path.ismount(mounts[2]),rejected.stderr
     common[common.index('--password-file')+1]=str(changed_password)
     mounts[2]=start(2)

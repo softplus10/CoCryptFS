@@ -3,9 +3,9 @@
 Client-side encrypted filesystem with concurrent multi-client access. **Early development.**
 
 CoCryptFS is a Rust/FUSE filesystem targeting shared, S3-compatible object storage.
-The experimental `format` / `mount-s3` commands provide encrypted S3-backed
-file and directory operations, fsync commits and remount persistence. The older
-`mount` command remains a read-only development scaffold. See the
+The experimental `format` / `mount` commands provide encrypted S3-backed
+file and directory operations, fsync commits and remount persistence. The
+`mount_test` command remains a read-only development scaffold. See the
 [S3/FUSE guide](docs/s3-fuse.md) for setup, supported behavior and limitations,
 and the [MinIO/filesystem benchmark](docs/benchmarks/s3-fuse-2026-11-24.md) for
 10 GiB and three-client results.
@@ -45,7 +45,7 @@ support for FUSE `DIRECT_IO_ALLOW_MMAP`.
 ```sh
 cargo build --locked
 mkdir -p mnt
-cargo run --locked -- mount ./mnt
+cargo run --locked -- mount_test ./mnt
 ```
 
 The process runs in the foreground. Use another terminal to inspect and unmount
@@ -161,7 +161,7 @@ With the S3 connection environment already configured:
 
 Run `cocryptfs change-password --prefix test/` to enter the current and new passwords
 with terminal echo disabled. New passwords are entered twice. `format`,
-`mount-s3`, and `gc` also prompt when `--password-file` (or
+`mount`, and `gc` also prompt when `--password-file` (or
 `COCRYPTFS_PASSWORD_FILE`) is omitted. For unattended use, provide password files:
 
 ```sh
@@ -179,6 +179,8 @@ new password file private. Additional keyslots, if present, are preserved.
 
 ## Source layout and writeback
 
+Command-line parsing, password input and command execution live in `src/cmd/`.
+`mount` runs the encrypted S3 filesystem; `mount_test` runs the read-only development scaffold.
 FUSE wiring lives in `src/handlers/`, separated into file/directory callbacks and
 adapter state. `src/volume/` owns file buffers, write generations and inode commits;
 `src/storage/` owns S3 I/O. `src/format/` and `src/crypto/` remain independent

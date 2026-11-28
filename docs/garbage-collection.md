@@ -5,7 +5,7 @@ It does not repair namespace operations, replay writes, restore open files, or
 change any live inode/header. It adds no journal, remote counter, or service.
 
 ```sh
-# Use the same S3 environment as format/mount-s3. Reporting performs no DELETE.
+# Use the same S3 environment as format/mount. Reporting performs no DELETE.
 cocryptfs gc --prefix test/ --password-file /private/password
 
 # First stop ALL clients of this volume, including mappings and upload workers.

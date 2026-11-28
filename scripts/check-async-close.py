@@ -95,7 +95,7 @@ log = open(log_path, 'ab')
 
 def start():
     global process
-    process = subprocess.Popen([binary, 'mount-s3', str(mount), *common,
+    process = subprocess.Popen([binary, 'mount', str(mount), *common,
                                 '--cache-dir', str(cache)], stdout=log, stderr=log)
     wait(lambda: os.path.ismount(mount), 'mount did not start')
 

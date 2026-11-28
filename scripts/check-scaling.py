@@ -38,7 +38,7 @@ cache=workspace/'bounded-cache'
 mount.mkdir(exist_ok=True)
 cache.mkdir(exist_ok=True)
 log=open(workspace/'bounded-client.log','ab')
-proc=subprocess.Popen([binary,'mount-s3',str(mount),'--password-file',password,'--prefix',prefix,'--cache-dir',str(cache),'--chunk-size','65536','--parallelism','2','--memory-mib','16','--spool-mib','1','--s3-requests','4','--max-cached-inodes','64'],stdout=log,stderr=log)
+proc=subprocess.Popen([binary,'mount',str(mount),'--password-file',password,'--prefix',prefix,'--cache-dir',str(cache),'--chunk-size','65536','--parallelism','2','--memory-mib','16','--spool-mib','1','--s3-requests','4','--max-cached-inodes','64'],stdout=log,stderr=log)
 try:
     for _ in range(400):
         if os.path.ismount(mount):break

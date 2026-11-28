@@ -21,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-"$binary" mount "$work/mnt" >"$work/mount.log" 2>&1 &
+"$binary" mount_test "$work/mnt" >"$work/mount.log" 2>&1 &
 pid=$!
 attempt=0
 until mountpoint -q "$work/mnt"; do

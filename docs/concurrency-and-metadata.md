@@ -77,7 +77,7 @@ a chunk 404 can refresh them while preserving nonconflicting local changes. Fail
 polls keep their existing snapshots and log errors. No reader safety or global
 GC lease is inferred from these local pins.
 
-`mount-s3 --inode-poll-seconds N` adjusts the interval (minimum one second).
+`mount --inode-poll-seconds N` adjusts the interval (minimum one second).
 An open joining a clean local inode validates the server ETag and, if changed,
 replaces the working state for all its local handles. An open joining a dirty
 inode sees accepted local changes without silently rebasing, discarding or
