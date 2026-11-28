@@ -146,7 +146,7 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 chunks in memory, including shared access using a separately granted inode key.
 The [S3 volume layer](docs/s3-fuse.md) connects these helpers to writable FUSE
 and encrypted directory indexes. Old experimental formats are incompatible and
-rejected. Basic POSIX attributes and password changes are included; master-key
+rejected. Basic POSIX attributes and keyslot management are included; master-key
 rotation and revocation remain future work. The cryptographic integration has
 not received a security audit.
 
@@ -155,22 +155,29 @@ Routine upgrades must keep them usable by existing clients; incompatible format
 changes require explicit opt-in migration. See the [format compatibility
 policy](docs/file-index.md).
 
-## Password changes
+## Key management
+
+See [keyslots and header recovery](docs/key-management.md) for `inspect`, `add-key`,
+`change-key`, `remove-key`, `header-backup`, and `header-restore`. Slots are named
+by UUID; a single slot is selected automatically.
+
+### Changing a key password
 
 With the S3 connection environment already configured:
 
-Run `cocryptfs change-password --prefix test/` to enter the current and new passwords
+Run `cocryptfs change-key --prefix test/` to enter the current and new passwords
 with terminal echo disabled. New passwords are entered twice. `format`,
 `mount`, and `gc` also prompt when `--password-file` (or
 `COCRYPTFS_PASSWORD_FILE`) is omitted. For unattended use, provide password files:
 
 ```sh
-cocryptfs change-password --prefix test/ \
+cocryptfs change-key --prefix test/ \
   --password-file /private/old-password \
   --new-password-file /private/new-password
 ```
 
-The command authenticates the current first password slot, wraps the same master
+The command authenticates the selected password slot (`--slot UUID` is required
+when multiple slots exist), wraps the same master
 key using fresh Argon2id salt/AEAD nonces, reseals the authenticated header and
 replaces it with one If-Match PUT. Concurrent header changes fail without rebasing.
 Inodes/chunks are unchanged and existing mounts keep working. This replaces a

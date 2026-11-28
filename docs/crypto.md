@@ -75,10 +75,11 @@ header unlock, wrapped inode keys, shared inode access, variable-size chunk
 reassembly, metadata/AAD/ciphertext tampering and resource rejection for both AEADs.
 No security claim follows from round-trip tests alone.
 
-Password replacement is available through `change-password`: it rewraps the same
+Password replacement is available through `change-key`: it rewraps the same
 master key with fresh salt/nonces, reseals the keyslot-authenticating header and
 publishes one ETag CAS. It does not revoke cached headers/master keys. Other
-keyslots are preserved. There is no master-key rotation, key revocation,
+keyslots are preserved. `add-key` and `remove-key` reseal the same authenticated
+header and use the same exact-CAS policy; see [key management](key-management.md). There is no master-key rotation, key revocation,
 authenticated sharing grant, rollback protection, multi-object directory
 transaction or orphan/inode sweep yet. The experimental
 [S3/FUSE pipeline](s3-fuse.md) now uses these helpers for object storage.

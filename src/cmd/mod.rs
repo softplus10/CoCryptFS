@@ -1,11 +1,16 @@
 //! Command-line parsing and command execution for the cocryptfs binary.
+mod add_key;
 mod args;
-mod change_password;
+mod change_key;
 mod format;
 mod gc;
+mod header_backup;
+mod header_restore;
+mod inspect;
 mod mount;
 mod mount_test;
 mod password_input;
+mod remove_key;
 mod s3;
 
 use clap::{Parser, Subcommand};
@@ -28,8 +33,18 @@ enum Command {
     MountTest(mount_test::Args),
     /// Initialize a new encrypted volume in an unused S3 prefix.
     Format(args::VolumeArgs),
-    /// Replace the volume's first password slot using an ETag-conditional write.
-    ChangePassword(change_password::Args),
+    /// Replace the password wrapping a selected keyslot.
+    ChangeKey(change_key::Args),
+    /// Add another password for this volume.
+    AddKey(add_key::Args),
+    /// Remove a keyslot, authenticating with a remaining slot.
+    RemoveKey(remove_key::Args),
+    /// Inspect public header metadata, optionally authenticating it.
+    Inspect(inspect::Args),
+    /// Save the encrypted header to a new private local file.
+    HeaderBackup(header_backup::Args),
+    /// Restore a header while all clients are stopped.
+    HeaderRestore(header_restore::Args),
     /// Inspect unreachable objects; deletion requires all clients to be stopped.
     Gc(gc::Args),
     /// Mount an encrypted S3 volume with experimental writable FUSE support.
@@ -45,7 +60,12 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
     match Cli::parse().command {
         Command::MountTest(args) => mount_test::run(args),
         Command::Format(args) => format::run(args),
-        Command::ChangePassword(args) => change_password::run(args),
+        Command::ChangeKey(args) => change_key::run(args),
+        Command::AddKey(args) => add_key::run(args),
+        Command::RemoveKey(args) => remove_key::run(args),
+        Command::Inspect(args) => inspect::run(args),
+        Command::HeaderBackup(args) => header_backup::run(args),
+        Command::HeaderRestore(args) => header_restore::run(args),
         Command::Gc(args) => gc::run(args),
         Command::Mount(args) => mount::run(args),
         Command::S3 { command } => s3::run(command),
@@ -107,5 +127,45 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::Gc(_)));
+    }
+    #[test]
+    fn key_commands_require_valid_uuids_and_restore_requires_offline_mode() {
+        let slot = "7fe5dd55-4941-4ceb-a1f7-a5b03256c812";
+        for command in ["add-key", "change-key"] {
+            assert!(
+                Cli::try_parse_from(["cocryptfs", command, "--bucket", "b", "--slot", slot])
+                    .is_ok()
+            );
+            assert!(
+                Cli::try_parse_from(["cocryptfs", command, "--bucket", "b", "--slot", "bad"])
+                    .is_err()
+            );
+        }
+        assert!(Cli::try_parse_from(["cocryptfs", "change-password", "--bucket", "b"]).is_err());
+        let arguments = [
+            "cocryptfs",
+            "header-restore",
+            "--bucket",
+            "b",
+            "--input",
+            "header",
+            "--expected-id",
+            slot,
+        ];
+        let error = Cli::try_parse_from(arguments).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--offline"));
+        assert!(Cli::try_parse_from(arguments.into_iter().chain(["--offline"])).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "cocryptfs",
+                "inspect",
+                "--bucket",
+                "b",
+                "--id-only",
+                "--verify"
+            ])
+            .is_err()
+        );
     }
 }

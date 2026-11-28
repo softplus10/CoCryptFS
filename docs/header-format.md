@@ -13,7 +13,8 @@ eight-byte field. Magic is `COCFSHDR` for Header and `COCFSCFG` for decrypted
 ProtectedConfig.
 Canonical Postcard encoding is required, including no trailing bytes. Struct
 field order and enum variant order are part of the schema. Rust memory layouts
-are never written to disk. IDs use random 16-byte values, not an allocation counter.
+are never written to disk. IDs are stored as 16-byte values, not an allocation counter. New keyslot and
+filesystem IDs are random UUID v4 values and use canonical UUID text in the CLI.
 
 ```
 Header {
@@ -64,8 +65,10 @@ Version is serialized as u16. Wrapped-key ciphertexts are bound by the protected
 config's AAD; ciphertext is excluded from its own AAD. Modifying slots or public
 header metadata requires resealing the protected config with a fresh nonce.
 The unlock API selects one explicit slot; it does not run every supplied KDF.
-Header creation/unlock is implemented in memory. Password changes, slot editing,
-S3 publication, rollback protection, and revocation workflows remain future work.
+Header creation/unlock and slot addition/replacement/removal are implemented in
+memory. The volume layer publishes authenticated edits with one exact ETag CAS.
+See [key management](key-management.md) for UUID selection, backup and restore.
+Rollback protection and master-key revocation remain future work.
 
 ## Limits and extensions
 

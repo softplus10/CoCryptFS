@@ -142,7 +142,7 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
             .is_err()
     );
     assert!(
-        Volume::open(c.clone(), prefix.clone(), b"wrong", 128 * 1024, 4)
+        Volume::open(c.clone(), prefix.clone(), b"wrong", None, 128 * 1024, 4)
             .await
             .is_err()
     );
@@ -158,7 +158,7 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     file.commit().await.unwrap();
     drop(file);
     // New client uses a different write policy. Stored chunks remain variable-sized.
-    let other = Volume::open(c.clone(), prefix.clone(), password, 256 * 1024, 4)
+    let other = Volume::open(c.clone(), prefix.clone(), password, None, 256 * 1024, 4)
         .await
         .unwrap();
     let mut reader = other.file(other.load(id).await.unwrap(), &cache).unwrap();
@@ -273,10 +273,10 @@ async fn three_clients_merge_disjoint_bytes_and_refresh_retired_reader_snapshot(
     let first = Volume::format(c.clone(), prefix.clone(), password, 128 * 1024, 4)
         .await
         .unwrap();
-    let second = Volume::open(c.clone(), prefix.clone(), password, 128 * 1024, 4)
+    let second = Volume::open(c.clone(), prefix.clone(), password, None, 128 * 1024, 4)
         .await
         .unwrap();
-    let third = Volume::open(c, prefix, password, 128 * 1024, 4)
+    let third = Volume::open(c, prefix, password, None, 128 * 1024, 4)
         .await
         .unwrap();
     let cache = std::env::temp_dir().join(format!("cocryptfs-merge-{}", std::process::id()));
@@ -323,10 +323,17 @@ async fn directory_lease_excludes_other_clients_until_release() {
     let a = Volume::format(c.clone(), prefix.clone(), b"lease test", 128 * 1024, 4)
         .await
         .unwrap();
-    let b = Volume::open(c.clone(), prefix.clone(), b"lease test", 128 * 1024, 4)
-        .await
-        .unwrap();
-    let other = Volume::open(c, prefix, b"lease test", 128 * 1024, 4)
+    let b = Volume::open(
+        c.clone(),
+        prefix.clone(),
+        b"lease test",
+        None,
+        128 * 1024,
+        4,
+    )
+    .await
+    .unwrap();
+    let other = Volume::open(c, prefix, b"lease test", None, 128 * 1024, 4)
         .await
         .unwrap();
     let (left, right) = tokio::join!(
@@ -352,4 +359,221 @@ async fn directory_lease_excludes_other_clients_until_release() {
         .unwrap();
     assert_eq!(a.list(a.root).await.unwrap()[0].name, "after-release");
     assert!(b.load(b.root).await.unwrap().body.lease.is_none());
+}
+
+#[test]
+#[ignore = "requires a disposable real S3/MinIO bucket"]
+fn key_administration_cli_roundtrip_and_private_header_backups() {
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        process::{Command, Output},
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "cocryptfs-key-cli-{}",
+        uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
+    ));
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    for (name, password) in [
+        ("one", b"one".as_slice()),
+        ("two", b"two"),
+        ("three", b"three"),
+    ] {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join(name))
+            .unwrap();
+        file.write_all(password).unwrap();
+    }
+    let prefix = prefix();
+    let call = |command: &str, args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_cocryptfs"))
+            .arg(command)
+            .args(["--prefix", &prefix])
+            .args(args)
+            .current_dir(&directory)
+            .env("RUST_LOG", "off")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let success = |output: Output| -> String {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let value = |output: &str, label: &str| -> String {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(label))
+            .unwrap()
+            .to_owned()
+    };
+    success(call("format", &["--password-file", "one"]));
+    let info = success(call("inspect", &[]));
+    assert!(info.contains("NOT VERIFIED"));
+    let first = value(&info, "Slot UUID: ");
+    let id = value(&info, "Volume ID: ");
+    assert_eq!(success(call("inspect", &["--id-only"])).trim(), id);
+    success(call("inspect", &["--verify", "--password-file", "one"]));
+    success(call("header-backup", &["--output", "header.backup"]));
+    let backup_path = directory.join("header.backup");
+    assert_eq!(
+        fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let backup = fs::read(&backup_path).unwrap();
+    assert!(
+        !call("header-backup", &["--output", "header.backup"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&backup_path).unwrap(), backup);
+    let added = success(call(
+        "add-key",
+        &["--password-file", "one", "--new-password-file", "two"],
+    ));
+    let second = value(&added, "Added keyslot: ");
+    assert!(
+        !call("inspect", &["--verify", "--password-file", "two"])
+            .status
+            .success()
+    );
+    success(call(
+        "inspect",
+        &["--verify", "--slot", &second, "--password-file", "two"],
+    ));
+    assert!(
+        !call(
+            "inspect",
+            &["--verify", "--slot", "invalid", "--password-file", "two"]
+        )
+        .status
+        .success()
+    );
+    success(call(
+        "change-key",
+        &[
+            "--slot",
+            &second,
+            "--password-file",
+            "two",
+            "--new-password-file",
+            "three",
+        ],
+    ));
+    assert!(
+        !call(
+            "inspect",
+            &["--verify", "--slot", &second, "--password-file", "two"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !call(
+            "remove-key",
+            &[
+                "--slot",
+                &first,
+                "--target-slot",
+                &first,
+                "--password-file",
+                "one"
+            ]
+        )
+        .status
+        .success()
+    );
+    success(call(
+        "remove-key",
+        &[
+            "--slot",
+            &second,
+            "--target-slot",
+            &first,
+            "--password-file",
+            "three",
+        ],
+    ));
+    success(call("inspect", &["--verify", "--password-file", "three"]));
+    assert!(
+        !call(
+            "remove-key",
+            &["--target-slot", &second, "--password-file", "three"]
+        )
+        .status
+        .success()
+    );
+    let info = success(call("inspect", &[]));
+    let etag = value(&info, "ETag: ");
+    assert!(
+        !call(
+            "header-restore",
+            &[
+                "--input",
+                "header.backup",
+                "--expected-id",
+                &id,
+                "--expected-etag",
+                &etag,
+                "--password-file",
+                "one"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !call(
+            "header-restore",
+            &[
+                "--input",
+                "header.backup",
+                "--expected-id",
+                &id,
+                "--offline",
+                "--password-file",
+                "one"
+            ]
+        )
+        .status
+        .success()
+    );
+    success(call(
+        "header-restore",
+        &[
+            "--input",
+            "header.backup",
+            "--expected-id",
+            &id,
+            "--expected-etag",
+            &etag,
+            "--offline",
+            "--password-file",
+            "one",
+        ],
+    ));
+    success(call("inspect", &["--verify", "--password-file", "one"]));
+    assert!(
+        !call("inspect", &["--verify", "--password-file", "three"])
+            .status
+            .success()
+    );
+    success(call("header-backup", &["--output", "restored.backup"]));
+    assert_eq!(fs::read(directory.join("restored.backup")).unwrap(), backup);
 }

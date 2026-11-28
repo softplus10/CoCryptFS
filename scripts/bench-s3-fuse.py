@@ -356,7 +356,7 @@ try:
     password_fd=os.open(changed_password,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
     try:os.write(password_fd,b'disposable changed integration password\n')
     finally:os.close(password_fd)
-    subprocess.run([binary,'change-password','--prefix',prefix,'--password-file',password,'--new-password-file',str(changed_password)],check=True)
+    subprocess.run([binary,'change-key','--prefix',prefix,'--password-file',password,'--new-password-file',str(changed_password)],check=True)
     assert (mounts[0]/'nested'/'small').read_bytes()==b'hello'
     stop(2)
     rejected=subprocess.run([binary,'mount',str(mounts[2]),*common,'--cache-dir',str(root/'cache-2')],capture_output=True,timeout=30)

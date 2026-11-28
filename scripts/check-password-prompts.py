@@ -67,7 +67,7 @@ interactive(['format'], [(b'New volume password:', secret), (b'Confirm password:
             b'passwords do not match')
 interactive(['format'], [(b'New volume password:', b'')], b'password must not be empty')
 interactive(['gc'], [(b'Volume password:', secret)], b'set both S3_ACCESS_KEY_ID')
-interactive(['change-password'], [(b'Current volume password:', secret),
+interactive(['change-key'], [(b'Current volume password:', secret),
             (b'New volume password:', secret), (b'Confirm password:', secret)],
             b'set both S3_ACCESS_KEY_ID')
 

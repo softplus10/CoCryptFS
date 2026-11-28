@@ -31,7 +31,7 @@ Configure `S3_BUCKET`, `S3_ENDPOINT_URL`, `S3_REGION`, `S3_FORCE_PATH_STYLE` as 
 `s3 check`. A prefix names one volume and must end with `/`.
 
 Omit `--password-file` for hidden input on the controlling terminal. `format`
-asks for the new password twice; `mount` and `gc` ask once. `change-password`
+asks for the new password twice; `mount` and `gc` ask once. `change-key`
 asks for the current password and asks for the new password twice, unless the
 respective `--password-file`/`--new-password-file` is supplied. `COCRYPTFS_PASSWORD_FILE`
 also selects file input. A process with no controlling terminal must supply the
@@ -53,9 +53,10 @@ fusermount3 -u /tmp/cocryptfs-mount
 `--create-bucket` flag explicitly creates a bucket for test/development setup;
 it is not accepted by `mount`. It uses the simple CreateBucket request suitable
 for MinIO/us-east-1, not AWS location-constraint provisioning in other regions.
-Mounting unlocks the first keyslot. A password file is interpreted as bytes with
+Mounting selects the sole keyslot automatically; with multiple slots,
+`--slot UUID` selects the one to unlock. A password file is interpreted as bytes with
 one trailing LF and optional preceding CR removed; empty passwords are rejected.
-`change-password --prefix test/ --password-file /private/old-password
+`change-key --prefix test/ --password-file /private/old-password
 --new-password-file /private/new-password` replaces that slot with one exact
 header CAS. It preserves the master key, naming keys, file objects and other
 slots; existing mounts remain usable. A competing header edit is reported as a

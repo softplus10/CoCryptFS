@@ -245,12 +245,12 @@ async fn password_change_only_updates_header_and_existing_mount_can_keep_writing
     file.commit().await.unwrap();
     let before = server.state.objects.lock().unwrap().clone();
     assert!(
-        Volume::change_password(connection.clone(), prefix, b"wrong", b"new")
+        Volume::change_key(connection.clone(), prefix, None, b"wrong", b"new")
             .await
             .is_err()
     );
     assert_eq!(*server.state.objects.lock().unwrap(), before);
-    Volume::change_password(connection.clone(), prefix, b"old", b"new")
+    Volume::change_key(connection.clone(), prefix, None, b"old", b"new")
         .await
         .unwrap();
     {
@@ -263,11 +263,18 @@ async fn password_change_only_updates_header_and_existing_mount_can_keep_writing
         }
     }
     assert!(
-        Volume::open(connection.clone(), prefix.into(), b"old", 128 * 1024, 2)
-            .await
-            .is_err()
+        Volume::open(
+            connection.clone(),
+            prefix.into(),
+            b"old",
+            None,
+            128 * 1024,
+            2
+        )
+        .await
+        .is_err()
     );
-    let reopened = Volume::open(connection, prefix.into(), b"new", 128 * 1024, 2)
+    let reopened = Volume::open(connection, prefix.into(), b"new", None, 128 * 1024, 2)
         .await
         .unwrap();
     assert_eq!(reopened.fs_id, v.fs_id);
@@ -292,8 +299,8 @@ async fn competing_password_changes_have_one_winner_and_never_overwrite_it() {
         .await
         .unwrap();
     let (a, b) = tokio::join!(
-        Volume::change_password(connection.clone(), prefix, b"old", b"one"),
-        Volume::change_password(connection.clone(), prefix, b"old", b"two")
+        Volume::change_key(connection.clone(), prefix, None, b"old", b"one"),
+        Volume::change_key(connection.clone(), prefix, None, b"old", b"two")
     );
     assert_ne!(a.is_ok(), b.is_ok());
     let (winner, loser) = if a.is_ok() {
@@ -301,11 +308,18 @@ async fn competing_password_changes_have_one_winner_and_never_overwrite_it() {
     } else {
         (b"two", b"one")
     };
-    Volume::open(connection.clone(), prefix.into(), winner, 128 * 1024, 2)
-        .await
-        .unwrap();
+    Volume::open(
+        connection.clone(),
+        prefix.into(),
+        winner,
+        None,
+        128 * 1024,
+        2,
+    )
+    .await
+    .unwrap();
     assert!(
-        Volume::open(connection, prefix.into(), loser, 128 * 1024, 2)
+        Volume::open(connection, prefix.into(), loser, None, 128 * 1024, 2)
             .await
             .is_err()
     );

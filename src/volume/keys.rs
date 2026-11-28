@@ -1,0 +1,184 @@
+//! Authenticated keyslot edits and exact-CAS header administration.
+use super::{Error, Result, Volume};
+use crate::{
+    crypto::{kdf, objects},
+    format::{
+        header::{Header, MAX_SIZE},
+        inode,
+    },
+    storage::s3::{Connection, PutResult},
+};
+
+/// A bounded, structurally valid header snapshot. It is untrusted until unlocked.
+pub struct HeaderSession {
+    connection: Connection,
+    name: String,
+    header: Header,
+    bytes: Vec<u8>,
+    etag: String,
+}
+
+/// Restore never overwrites an existing object without its exact ETag.
+pub struct RestoreOptions {
+    pub expected_filesystem_id: [u8; 16],
+    pub expected_etag: Option<String>,
+    pub slot: Option<[u8; 16]>,
+}
+
+pub(super) fn select_slot(header: &Header, slot: Option<[u8; 16]>) -> Result<[u8; 16]> {
+    let id = match slot {
+        Some(id) => id,
+        None if header.keyslots.len() == 1 => header.keyslots[0].id,
+        None => {
+            return Err(Error::Other(
+                "multiple keyslots; select one with --slot UUID".into(),
+            ));
+        }
+    };
+    if !header.keyslots.iter().any(|s| s.id == id) {
+        return Err(Error::Other("unknown keyslot UUID".into()));
+    }
+    Ok(id)
+}
+
+impl HeaderSession {
+    pub async fn open(connection: Connection, prefix: &str) -> Result<Self> {
+        Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
+        let name = format!("{prefix}header");
+        let stored = connection
+            .get(&name, MAX_SIZE)
+            .await?
+            .ok_or(Error::Missing)?;
+        Ok(Self {
+            header: Header::decode(&stored.bytes)?,
+            bytes: stored.bytes,
+            etag: stored.etag,
+            connection,
+            name,
+        })
+    }
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
+    pub fn verify(&self, slot: Option<[u8; 16]>, password: &[u8]) -> Result<()> {
+        let id = select_slot(&self.header, slot)?;
+        objects::unlock_header(&self.header, password, &id)?;
+        Ok(())
+    }
+    async fn publish(&mut self, next: Header) -> Result<()> {
+        let bytes = next.encode()?;
+        match self
+            .connection
+            .put(&self.name, bytes.clone(), Some(&self.etag))
+            .await?
+        {
+            PutResult::Applied(etag) => {
+                self.header = next;
+                self.bytes = bytes;
+                self.etag = etag;
+                Ok(())
+            }
+            PutResult::Conflict => Err(Error::Conflict),
+        }
+    }
+    pub async fn change_key(
+        &mut self,
+        slot: Option<[u8; 16]>,
+        old: &[u8],
+        new: &[u8],
+    ) -> Result<()> {
+        let id = select_slot(&self.header, slot)?;
+        let next = objects::change_key(
+            &self.header,
+            &id,
+            old,
+            new,
+            &kdf::argon2id::Parameters::recommended()?,
+        )?;
+        self.publish(next).await
+    }
+    pub async fn add_key(
+        &mut self,
+        slot: Option<[u8; 16]>,
+        password: &[u8],
+        new: &[u8],
+    ) -> Result<[u8; 16]> {
+        let id = select_slot(&self.header, slot)?;
+        let (next, added) = objects::add_key(
+            &self.header,
+            &id,
+            password,
+            new,
+            &kdf::argon2id::Parameters::recommended()?,
+        )?;
+        self.publish(next).await?;
+        Ok(added)
+    }
+    pub async fn remove_key(
+        &mut self,
+        slot: Option<[u8; 16]>,
+        password: &[u8],
+        target: [u8; 16],
+    ) -> Result<()> {
+        let id = select_slot(&self.header, slot)?;
+        let next = objects::remove_key(&self.header, &id, password, &target)?;
+        self.publish(next).await
+    }
+    /// Caller must stop all clients first. Authenticate the backup and the root
+    /// at the destination prefix before any write, including missing/corrupt headers.
+    pub async fn restore(
+        connection: Connection,
+        prefix: &str,
+        bytes: Vec<u8>,
+        password: &[u8],
+        options: RestoreOptions,
+    ) -> Result<()> {
+        Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
+        let header = Header::decode(&bytes)?;
+        if header.filesystem_id != options.expected_filesystem_id {
+            return Err(Error::Other(
+                "backup volume ID does not match --expected-id".into(),
+            ));
+        }
+        let name = format!("{prefix}header");
+        let current = connection.get(&name, MAX_SIZE).await?;
+        match (&current, &options.expected_etag) {
+            (Some(_), None) => return Err(Error::Exists),
+            (Some(current), Some(etag)) if current.etag != *etag => return Err(Error::Conflict),
+            (None, Some(_)) => return Err(Error::Conflict),
+            _ => {}
+        }
+        if let Some(current) = &current
+            && let Ok(current) = Header::decode(&current.bytes)
+            && current.filesystem_id != header.filesystem_id
+        {
+            return Err(Error::Other(
+                "destination header belongs to another volume".into(),
+            ));
+        }
+        // Root names and AEAD bind the backup to this volume and full S3 prefix.
+        Volume::open_header(
+            connection.clone(),
+            prefix.into(),
+            password,
+            options.slot,
+            inode::MAX_INLINE_SIZE,
+            1,
+            header,
+        )
+        .await?;
+        match connection
+            .put(&name, bytes, options.expected_etag.as_deref())
+            .await?
+        {
+            PutResult::Applied(_) => Ok(()),
+            PutResult::Conflict => Err(Error::Conflict),
+        }
+    }
+}

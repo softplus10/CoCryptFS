@@ -48,3 +48,17 @@ pub(super) fn connection(args: S3Args) -> Result<Connection, ConnectionError> {
         timeout: Duration::from_secs(args.timeout_seconds),
     })
 }
+
+/// Authentication shared by key administration commands.
+#[derive(Args)]
+pub(super) struct KeyArgs {
+    #[command(flatten)]
+    pub(super) s3: S3Args,
+    #[arg(long, default_value = "cocryptfs/")]
+    pub(super) prefix: String,
+    #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
+    pub(super) password_file: Option<PathBuf>,
+    /// Keyslot UUID. Required when the header has more than one slot.
+    #[arg(long)]
+    pub(super) slot: Option<uuid::Uuid>,
+}

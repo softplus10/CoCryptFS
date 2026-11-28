@@ -13,6 +13,9 @@ use crate::handlers;
 #[derive(ClapArgs)]
 pub(super) struct Args {
     mountpoint: PathBuf,
+    /// Keyslot UUID; required for volumes with multiple slots.
+    #[arg(long)]
+    slot: Option<uuid::Uuid>,
     #[command(flatten)]
     volume: VolumeArgs,
     /// Private local directory for anonymous plaintext staging files.
@@ -39,6 +42,7 @@ pub(super) struct Args {
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     let Args {
         mountpoint,
+        slot,
         volume: args,
         cache_dir,
         threads,
@@ -69,6 +73,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         connection(args.s3)?.with_request_limit(s3_requests)?,
         args.prefix,
         &password_input::read(args.password_file.as_deref(), "Volume password: ", false)?,
+        slot.map(|id| *id.as_bytes()),
         args.chunk_size,
         args.parallelism,
     ))?;

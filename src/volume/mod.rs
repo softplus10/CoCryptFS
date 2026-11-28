@@ -69,6 +69,8 @@ impl From<tokio::task::JoinError> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 mod directory_index;
+mod keys;
+pub use keys::{HeaderSession, RestoreOptions};
 mod file_index;
 mod gc;
 pub mod resources;
@@ -158,35 +160,18 @@ impl Volume {
             }
         }
     }
-    /// Replace the first password slot with one exact header CAS. A competing
-    /// header edit is reported, never rebased onto another password change.
-    pub async fn change_password(
+    /// Change one selected keyslot with one exact header CAS.
+    pub async fn change_key(
         connection: Connection,
         prefix: &str,
+        slot: Option<[u8; 16]>,
         old_password: &[u8],
         new_password: &[u8],
     ) -> Result<()> {
-        Self::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
-        let name = format!("{prefix}header");
-        let stored = connection
-            .get(&name, crate::format::header::MAX_SIZE)
+        HeaderSession::open(connection, prefix)
             .await?
-            .ok_or(Error::Missing)?;
-        let header = Header::decode(&stored.bytes)?;
-        let next = objects::change_password(
-            &header,
-            &header.keyslots[0].id,
-            old_password,
-            new_password,
-            &kdf::argon2id::Parameters::recommended()?,
-        )?;
-        match connection
-            .put(&name, next.encode()?, Some(&stored.etag))
-            .await?
-        {
-            PutResult::Applied(_) => Ok(()),
-            PutResult::Conflict => Err(Error::Conflict),
-        }
+            .change_key(slot, old_password, new_password)
+            .await
     }
     fn validate_policy(prefix: &str, chunk_size: usize, parallelism: usize) -> Result<()> {
         if prefix.is_empty()
@@ -269,6 +254,7 @@ impl Volume {
         connection: Connection,
         prefix: String,
         password: &[u8],
+        slot: Option<[u8; 16]>,
         chunk_size: usize,
         parallelism: usize,
     ) -> Result<Arc<Self>> {
@@ -278,7 +264,29 @@ impl Volume {
             .await?
             .ok_or(Error::Missing)?;
         let header = Header::decode(&stored.bytes)?;
-        let unlocked = objects::unlock_header(&header, password, &header.keyslots[0].id)?;
+        Self::open_header(
+            connection,
+            prefix,
+            password,
+            slot,
+            chunk_size,
+            parallelism,
+            header,
+        )
+        .await
+    }
+    async fn open_header(
+        connection: Connection,
+        prefix: String,
+        password: &[u8],
+        slot: Option<[u8; 16]>,
+        chunk_size: usize,
+        parallelism: usize,
+        header: Header,
+    ) -> Result<Arc<Self>> {
+        Self::validate_policy(&prefix, chunk_size, parallelism)?;
+        let id = keys::select_slot(&header, slot)?;
+        let unlocked = objects::unlock_header(&header, password, &id)?;
         let volume = Arc::new(Self {
             fs_id: header.filesystem_id,
             root: unlocked.config.root_inode,

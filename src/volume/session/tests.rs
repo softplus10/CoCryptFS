@@ -1,6 +1,7 @@
 //! Deterministic loopback S3 fixture with controllable upload gates/failures.
 mod directory_and_password;
 mod garbage_collection;
+mod keys;
 mod scaling;
 mod writeback;
 use super::*;

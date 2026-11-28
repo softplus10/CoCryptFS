@@ -14,6 +14,9 @@ pub(super) struct Args {
     s3: S3Args,
     #[arg(long, default_value = "cocryptfs/")]
     prefix: String,
+    /// Keyslot UUID; required for volumes with multiple slots.
+    #[arg(long)]
+    slot: Option<uuid::Uuid>,
     #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
     password_file: Option<PathBuf>,
     /// Delete unreachable objects instead of reporting only.
@@ -31,6 +34,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     let Args {
         s3,
         prefix,
+        slot,
         password_file,
         delete,
         offline: _offline,
@@ -39,9 +43,15 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     let password = password_input::read(password_file.as_deref(), "Volume password: ", false)?;
     let max_objects = usize::try_from(max_objects)?;
     let report = tokio::runtime::Runtime::new()?.block_on(async {
-        let volume =
-            cocryptfs::volume::Volume::open(connection(s3)?, prefix, &password, 8 * 1024 * 1024, 8)
-                .await?;
+        let volume = cocryptfs::volume::Volume::open(
+            connection(s3)?,
+            prefix,
+            &password,
+            slot.map(|id| *id.as_bytes()),
+            8 * 1024 * 1024,
+            8,
+        )
+        .await?;
         volume
             .collect_garbage(cocryptfs::volume::GcOptions {
                 delete,

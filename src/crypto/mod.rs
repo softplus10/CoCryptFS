@@ -50,3 +50,10 @@ pub fn random_array<const N: usize>() -> Result<[u8; N]> {
     getrandom::getrandom(&mut bytes).map_err(|_| Error::Random)?;
     Ok(bytes)
 }
+
+/// Random RFC 9562 UUID v4, stored as the existing 16-byte ID representation.
+pub fn random_uuid() -> Result<[u8; 16]> {
+    Ok(uuid::Builder::from_random_bytes(random_array()?)
+        .into_uuid()
+        .into_bytes())
+}

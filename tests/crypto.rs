@@ -32,10 +32,10 @@ fn password_change_preserves_master_and_naming_keys_and_authenticates_slot_edits
         let bytes = header.encode().unwrap();
         let mut next_params = params();
         next_params.salt = [8; 16];
-        assert!(objects::change_password(&header, &slot, b"wrong", b"new", &next_params).is_err());
-        assert!(objects::change_password(&header, &slot, b"old", b"", &next_params).is_err());
+        assert!(objects::change_key(&header, &slot, b"wrong", b"new", &next_params).is_err());
+        assert!(objects::change_key(&header, &slot, b"old", b"", &next_params).is_err());
         assert_eq!(header.encode().unwrap(), bytes);
-        let next = objects::change_password(&header, &slot, b"old", b"new", &next_params).unwrap();
+        let next = objects::change_key(&header, &slot, b"old", b"new", &next_params).unwrap();
         assert_eq!(next.filesystem_id, header.filesystem_id);
         assert_eq!(next.keyslots[0].id, slot);
         assert_ne!(next.protected.nonce, header.protected.nonce);
@@ -326,5 +326,63 @@ fn header_public_metadata_and_body_tampering_fail_unlock() {
     changes.push(h);
     for h in changes {
         assert!(objects::unlock_header(&h, b"password", &slot).is_err());
+    }
+}
+
+#[test]
+fn keyslot_lifecycle_preserves_keys_and_authenticates_the_complete_slot_list() {
+    for suite in suites() {
+        let algorithm = enc::algorithm(suite).unwrap();
+        let (header, original) =
+            objects::create_header(b"one", [9; 16], &algorithm, &params()).unwrap();
+        let first = header.keyslots[0].id;
+        assert_eq!(uuid::Uuid::from_bytes(first).get_version_num(), 4);
+        assert_eq!(
+            uuid::Uuid::from_bytes(first).get_variant(),
+            uuid::Variant::RFC4122
+        );
+        assert!(objects::remove_key(&header, &first, b"one", &first).is_err());
+        assert!(objects::add_key(&header, &first, b"wrong", b"two", &params()).is_err());
+        assert!(objects::add_key(&header, &first, b"one", b"", &params()).is_err());
+        let (added, second) = objects::add_key(&header, &first, b"one", b"two", &params()).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(added.keyslots[0], header.keyslots[0]);
+        assert_ne!(added.protected.nonce, header.protected.nonce);
+        assert_eq!(uuid::Uuid::from_bytes(second).get_version_num(), 4);
+        let mut proof = enc::region(algorithm).unwrap();
+        enc::seal(&mut proof, &original.master_key, b"master", b"proof").unwrap();
+        for (id, password) in [(first, b"one"), (second, b"two")] {
+            let opened = objects::unlock_header(&added, password, &id).unwrap();
+            assert_eq!(opened.config, original.config);
+            assert_eq!(
+                &**enc::open(&proof, &opened.master_key, b"master").unwrap(),
+                b"proof"
+            );
+        }
+        let changed = objects::change_key(&added, &second, b"two", b"three", &params()).unwrap();
+        assert_eq!(changed.keyslots[0], header.keyslots[0]);
+        assert_eq!(changed.keyslots[1].id, second);
+        assert!(objects::unlock_header(&changed, b"two", &second).is_err());
+        objects::unlock_header(&changed, b"three", &second).unwrap();
+        assert!(objects::remove_key(&changed, &first, b"one", &first).is_err());
+        assert!(objects::remove_key(&changed, &second, b"wrong", &first).is_err());
+        assert!(objects::remove_key(&changed, &second, b"three", &[0; 16]).is_err());
+        let removed = objects::remove_key(&changed, &second, b"three", &first).unwrap();
+        assert_eq!(removed.keyslots.len(), 1);
+        assert!(objects::unlock_header(&removed, b"one", &first).is_err());
+        objects::unlock_header(&removed, b"three", &second).unwrap();
+        let mut tampered = changed.clone();
+        tampered.keyslots.remove(0);
+        assert!(objects::unlock_header(&tampered, b"three", &second).is_err());
+        let mut tampered = changed.clone();
+        tampered.keyslots.swap(0, 1);
+        assert!(objects::unlock_header(&tampered, b"one", &first).is_err());
+        let mut full = header.clone();
+        while full.keyslots.len() < cocryptfs::format::header::MAX_KEYSLOTS {
+            let mut slot = header.keyslots[0].clone();
+            slot.id = crypto::random_uuid().unwrap();
+            full.keyslots.push(slot);
+        }
+        assert!(objects::add_key(&full, &first, b"one", b"extra", &params()).is_err());
     }
 }

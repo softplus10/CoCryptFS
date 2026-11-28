@@ -18,7 +18,7 @@ pub fn create_header(
     suite: &Algorithm,
     parameters: &kdf::argon2id::Parameters,
 ) -> Result<(Header, UnlockedHeader)> {
-    let fs = random_array()?;
+    let fs = super::random_uuid()?;
     let master_key = SecretKey::generate()?;
     let config = ProtectedConfig {
         root_inode,
@@ -31,7 +31,7 @@ pub fn create_header(
     let kdf = parameters.algorithm()?;
     let kek = kdf::argon2id::derive(password, &kdf)?;
     let mut slot = Keyslot {
-        id: random_array()?,
+        id: super::random_uuid()?,
         kdf,
         wrapped_master_key: enc::region(suite.clone())?,
         extensions: Vec::new(),
@@ -88,7 +88,7 @@ pub fn unlock_header(
 
 /// Replace one password wrapper without changing the master or naming keys.
 /// All keyslots are authenticated by the protected header, so reseal it too.
-pub fn change_password(
+pub fn change_key(
     header: &Header,
     slot_id: &[u8; 16],
     old_password: &[u8],
@@ -111,21 +111,86 @@ pub fn change_password(
         &aad,
         &unlocked.master_key.0,
     )?;
-    next.protected = enc::region(header.protected.algorithm.clone())?;
+    reseal_header(next, &unlocked)
+}
+
+fn reseal_header(mut header: Header, unlocked: &UnlockedHeader) -> Result<Header> {
+    header.protected = enc::region(header.protected.algorithm.clone())?;
     let key = kdf::derive(
         &unlocked.master_key,
-        &next.filesystem_id,
+        &header.filesystem_id,
         kdf::Purpose::Header,
     )?;
-    let aad = next.protected_aad()?;
+    let aad = header.protected_aad()?;
     enc::seal(
-        &mut next.protected,
+        &mut header.protected,
         &key,
         &aad,
         &Zeroizing::new(unlocked.config.encode()?),
     )?;
-    next.encode()?;
-    Ok(next)
+    header.encode()?;
+    Ok(header)
+}
+
+/// Add an independent password wrapper for the same master key.
+pub fn add_key(
+    header: &Header,
+    auth_slot: &[u8; 16],
+    password: &[u8],
+    new_password: &[u8],
+    parameters: &kdf::argon2id::Parameters,
+) -> Result<(Header, [u8; 16])> {
+    if new_password.is_empty() {
+        return Err(Error::Invalid("empty password"));
+    }
+    if header.keyslots.len() >= crate::format::header::MAX_KEYSLOTS {
+        return Err(Error::Invalid("keyslot limit reached"));
+    }
+    let unlocked = unlock_header(header, password, auth_slot)?;
+    let mut id = super::random_uuid()?;
+    while header.keyslots.iter().any(|s| s.id == id) {
+        id = super::random_uuid()?;
+    }
+    let kdf = parameters.algorithm()?;
+    let kek = kdf::argon2id::derive(new_password, &kdf)?;
+    let mut slot = Keyslot {
+        id,
+        kdf,
+        wrapped_master_key: enc::region(header.protected.algorithm.clone())?,
+        extensions: vec![],
+    };
+    let aad = slot.wrapping_aad(&header.filesystem_id)?;
+    enc::seal(
+        &mut slot.wrapped_master_key,
+        &kek,
+        &aad,
+        &unlocked.master_key.0,
+    )?;
+    let mut next = header.clone();
+    next.keyslots.push(slot);
+    Ok((reseal_header(next, &unlocked)?, id))
+}
+
+/// Authenticate with a surviving slot. The final slot can never be removed.
+pub fn remove_key(
+    header: &Header,
+    auth_slot: &[u8; 16],
+    password: &[u8],
+    target: &[u8; 16],
+) -> Result<Header> {
+    if header.keyslots.len() <= 1 {
+        return Err(Error::Invalid("cannot remove the last keyslot"));
+    }
+    if auth_slot == target {
+        return Err(Error::Invalid("authenticate with a remaining keyslot"));
+    }
+    if !header.keyslots.iter().any(|s| &s.id == target) {
+        return Err(Error::Invalid("unknown keyslot"));
+    }
+    let unlocked = unlock_header(header, password, auth_slot)?;
+    let mut next = header.clone();
+    next.keyslots.retain(|s| &s.id != target);
+    reseal_header(next, &unlocked)
 }
 
 pub fn seal_inode(
