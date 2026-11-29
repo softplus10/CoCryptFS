@@ -60,6 +60,7 @@ pub struct S3Filesystem {
     pub(super) cache: PathBuf,
     pub(super) snapshots: Arc<Snapshots>,
     pub(super) writeback: Arc<Writeback>,
+    pub(super) capacity_bytes: u64,
     poller: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
 }
@@ -97,6 +98,7 @@ impl S3Filesystem {
         Self {
             volume,
             runtime,
+            capacity_bytes: 1 << 50, // 1 PiB, display only.
             state: Mutex::new(State {
                 nodes: HashMap::from([(1, root.clone())]),
                 ids: HashMap::from([(root.id, 1)]),
@@ -145,6 +147,9 @@ impl S3Filesystem {
             .get(&ino.0)
             .cloned()
             .ok_or(Error::Missing)
+    }
+    pub fn set_capacity_bytes(&mut self, bytes: u64) {
+        self.capacity_bytes = bytes;
     }
     pub fn set_node_limit(&self, limit: usize) -> Result<(), Error> {
         if limit < 2 {

@@ -8,6 +8,11 @@ use fuser::*;
 pub use state::S3Filesystem;
 use std::{ffi::OsStr, time::SystemTime};
 impl Filesystem for S3Filesystem {
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        // Virtual display capacity only; no usage requests or remote quota.
+        let blocks = self.capacity_bytes / 4096;
+        reply.statfs(blocks, blocks, blocks, 0, u64::MAX, 4096, 255, 4096);
+    }
     fn destroy(&mut self) {
         self.shutdown();
     }
