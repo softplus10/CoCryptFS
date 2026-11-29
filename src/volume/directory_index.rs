@@ -57,7 +57,7 @@ impl Volume {
     async fn read_page(&self, loaded: &Loaded, child: &Child, height: u8) -> Result<Page> {
         let name = self.page_name(&child.page)?;
         let bytes = self
-            .connection
+            .store
             .get(&name, child.page.len as usize + 64)
             .await?
             .ok_or(Error::ChunkMissing)?
@@ -88,7 +88,7 @@ impl Volume {
         };
         let name = self.page_name(&reference)?;
         let bytes = objects::seal_chunk(&loaded.key, &self.fs_id, &name, &loaded.suite, &plain)?;
-        match self.connection.put(&name, bytes, None).await? {
+        match self.store.put(&name, bytes, None).await? {
             PutResult::Applied(_) => Ok(Child {
                 first: page.first().into(),
                 page: reference,
@@ -142,14 +142,10 @@ impl Volume {
         }
     }
     pub async fn lookup(&self, id: [u8; 16], name: &str) -> Result<Option<Entry>> {
-        for _ in 0..16 {
-            let loaded = self.load(id).await?;
-            match self.lookup_loaded(&loaded, name).await {
-                Err(Error::ChunkMissing) if self.inode_etag(id).await? != loaded.etag => continue,
-                result => return result,
-            }
-        }
-        Err(Error::Conflict)
+        self.read_consistent(id, |loaded| async move {
+            self.lookup_loaded(&loaded, name).await
+        })
+        .await
     }
     pub(super) async fn directory_pages(
         &self,
@@ -341,57 +337,49 @@ impl Volume {
         if limit == 0 || limit > 256 {
             return Err(Error::Invalid);
         }
-        for _ in 0..16 {
-            let loaded = self.load(id).await?;
-            let result = async {
-                let bytes = payload(&loaded)?;
-                if !Root::is_tree(bytes) {
-                    return Ok(Directory::decode(bytes)?
-                        .entries
-                        .into_iter()
-                        .filter(|e| after.is_none_or(|a| e.name.as_str() > a))
-                        .take(limit)
-                        .collect());
-                }
-                let root = Root::decode(bytes)?;
-                let mut todo = vec![(root.child, root.height)];
-                let mut entries = vec![];
-                while let Some((child, height)) = todo.pop() {
-                    match self.read_page(&loaded, &child, height).await? {
-                        Page::Leaf(leaf) => {
-                            for entry in leaf {
-                                if after.is_none_or(|a| entry.name.as_str() > a) {
-                                    entries.push(entry);
-                                    if entries.len() == limit {
-                                        return Ok(entries);
-                                    }
+        self.read_consistent(id, |loaded| async move {
+            let bytes = payload(&loaded)?;
+            if !Root::is_tree(bytes) {
+                return Ok(Directory::decode(bytes)?
+                    .entries
+                    .into_iter()
+                    .filter(|e| after.is_none_or(|a| e.name.as_str() > a))
+                    .take(limit)
+                    .collect());
+            }
+            let root = Root::decode(bytes)?;
+            let mut todo = vec![(root.child, root.height)];
+            let mut entries = vec![];
+            while let Some((child, height)) = todo.pop() {
+                match self.read_page(&loaded, &child, height).await? {
+                    Page::Leaf(leaf) => {
+                        for entry in leaf {
+                            if after.is_none_or(|a| entry.name.as_str() > a) {
+                                entries.push(entry);
+                                if entries.len() == limit {
+                                    return Ok(entries);
                                 }
                             }
                         }
-                        Page::Branch(children) => {
-                            let first = after.map_or(0, |a| {
-                                children
-                                    .partition_point(|c| c.first.as_str() <= a)
-                                    .saturating_sub(1)
-                            });
-                            todo.extend(
-                                children
-                                    .into_iter()
-                                    .skip(first)
-                                    .rev()
-                                    .map(|c| (c, height - 1)),
-                            );
-                        }
+                    }
+                    Page::Branch(children) => {
+                        let first = after.map_or(0, |a| {
+                            children
+                                .partition_point(|c| c.first.as_str() <= a)
+                                .saturating_sub(1)
+                        });
+                        todo.extend(
+                            children
+                                .into_iter()
+                                .skip(first)
+                                .rev()
+                                .map(|c| (c, height - 1)),
+                        );
                     }
                 }
-                Ok(entries)
             }
-            .await;
-            match result {
-                Err(Error::ChunkMissing) if self.inode_etag(id).await? != loaded.etag => continue,
-                result => return result,
-            }
-        }
-        Err(Error::Conflict)
+            Ok(entries)
+        })
+        .await
     }
 }

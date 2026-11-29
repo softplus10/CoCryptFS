@@ -1,6 +1,6 @@
 //! Conditional namespace edits. Cross-directory rename is destination-first;
 //! interrupted changes are intentionally not recovered.
-use super::{Error, Lease, Loaded, Result, Volume};
+use super::{Error, Lease, Loaded, Result, Volume, cas_backoff, retry_cas};
 use crate::{
     crypto,
     format::{
@@ -34,42 +34,42 @@ fn check(leases: &[Lease]) -> Result<()> {
     }
     Ok(())
 }
-async fn pause(attempt: u32) {
-    tokio::time::sleep(std::time::Duration::from_millis(
-        (5u64 << attempt.min(5)).min(160),
-    ))
-    .await;
-}
 impl Volume {
     async fn lock_directories(
         &self,
         ids: impl IntoIterator<Item = [u8; 16]>,
     ) -> Result<Vec<Lease>> {
         let ids: BTreeSet<_> = ids.into_iter().collect();
-        for attempt in 0..16 {
-            let mut held = Vec::new();
-            let mut failure = None;
-            for id in &ids {
-                match self.acquire_directory_lease(*id).await {
-                    Ok(l) => held.push(l),
-                    Err(e) => {
-                        failure = Some(e);
-                        break;
+        retry_cas(|attempt| {
+            let ids = &ids;
+            async move {
+                let mut held = Vec::new();
+                let mut failure = None;
+                for id in ids {
+                    match self.acquire_directory_lease(*id).await {
+                        Ok(l) => held.push(l),
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
                     }
                 }
+                if failure.is_none() {
+                    return Ok(Some(held));
+                }
+                for l in held.into_iter().rev() {
+                    let _ = self.release_directory_lease(l).await;
+                }
+                match failure.unwrap() {
+                    Error::Conflict => {
+                        cas_backoff(attempt).await;
+                        Ok(None)
+                    }
+                    e => Err(e),
+                }
             }
-            if failure.is_none() {
-                return Ok(held);
-            }
-            for l in held.into_iter().rev() {
-                let _ = self.release_directory_lease(l).await;
-            }
-            match failure.unwrap() {
-                Error::Conflict => pause(attempt).await,
-                e => return Err(e),
-            }
-        }
-        Err(Error::Conflict)
+        })
+        .await
     }
     async fn unlock_directories(&self, held: Vec<Lease>, result: Result<()>) -> Result<()> {
         let mut failure = None;
@@ -92,52 +92,56 @@ impl Volume {
         next: Option<Entry>,
     ) -> Result<()> {
         validate_name(name)?;
-        for attempt in 0..16 {
-            let loaded = match self.load_writable(parent).await {
-                Ok(l) => l,
-                Err(Error::Conflict) => {
-                    pause(attempt).await;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let (content, retired) = match self
-                .prepare_directory_edit(&loaded, name, &expected, next.clone())
-                .await
-            {
-                Err(Error::ChunkMissing) if self.inode_etag(parent).await? != loaded.etag => {
-                    continue;
-                }
-                result => result?,
-            };
-            let mut body = loaded.body.clone();
-            body.content = content;
-            body.nlink = body
-                .nlink
-                .checked_sub(u32::from(
-                    expected
-                        .as_ref()
-                        .is_some_and(|e| e.kind == inode::DIRECTORY),
-                ))
-                .and_then(|n| {
-                    n.checked_add(u32::from(
-                        next.as_ref().is_some_and(|e| e.kind == inode::DIRECTORY),
+        retry_cas(|attempt| {
+            let expected = &expected;
+            let next = &next;
+            async move {
+                let loaded = match self.load_writable(parent).await {
+                    Ok(l) => l,
+                    Err(Error::Conflict) => {
+                        cas_backoff(attempt).await;
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let (content, retired) = match self
+                    .prepare_directory_edit(&loaded, name, expected, next.clone())
+                    .await
+                {
+                    Err(Error::ChunkMissing) if self.inode_etag(parent).await? != loaded.etag => {
+                        return Ok(None);
+                    }
+                    result => result?,
+                };
+                let mut body = loaded.body.clone();
+                body.content = content;
+                body.nlink = body
+                    .nlink
+                    .checked_sub(u32::from(
+                        expected
+                            .as_ref()
+                            .is_some_and(|e| e.kind == inode::DIRECTORY),
                     ))
-                })
-                .ok_or(Error::TooLarge)?;
-            body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
-            body.metadata.mtime = Timestamp::now();
-            body.metadata.ctime = body.metadata.mtime;
-            match self.publish(&loaded, &body, Some(&loaded.etag)).await {
-                Ok(_) => {
-                    self.delete_objects(retired).await;
-                    return Ok(());
+                    .and_then(|n| {
+                        n.checked_add(u32::from(
+                            next.as_ref().is_some_and(|e| e.kind == inode::DIRECTORY),
+                        ))
+                    })
+                    .ok_or(Error::TooLarge)?;
+                body.generation = body.generation.checked_add(1).ok_or(Error::TooLarge)?;
+                body.metadata.mtime = Timestamp::now();
+                body.metadata.ctime = body.metadata.mtime;
+                match self.publish(&loaded, &body, Some(&loaded.etag)).await {
+                    Ok(_) => {
+                        self.delete_objects(retired).await;
+                        Ok(Some(()))
+                    }
+                    Err(Error::Conflict) => Ok(None),
+                    Err(e) => Err(e),
                 }
-                Err(Error::Conflict) => continue,
-                Err(e) => return Err(e),
             }
-        }
-        Err(Error::Conflict)
+        })
+        .await
     }
     pub async fn create(&self, parent: [u8; 16], name: &str, kind: u8) -> Result<Loaded> {
         self.create_with_metadata(
@@ -269,7 +273,7 @@ impl Volume {
         Ok(bytes)
     }
     async fn change_links(&self, id: [u8; 16], delta: i32) -> Result<Loaded> {
-        for _ in 0..16 {
+        retry_cas(|_| async {
             let mut l = self.load_writable(id).await?;
             let mut b = l.body.clone();
             b.nlink = if delta < 0 {
@@ -283,13 +287,13 @@ impl Volume {
                 Ok(e) => {
                     l.body = b;
                     l.etag = e;
-                    return Ok(l);
+                    Ok(Some(l))
                 }
-                Err(Error::Conflict) => continue,
-                Err(e) => return Err(e),
+                Err(Error::Conflict) => Ok(None),
+                Err(e) => Err(e),
             }
-        }
-        Err(Error::Conflict)
+        })
+        .await
     }
     pub async fn link(&self, id: [u8; 16], parent: [u8; 16], name: &str) -> Result<Loaded> {
         validate_name(name)?;

@@ -6,12 +6,12 @@ mod scaling;
 mod writeback;
 use super::*;
 use crate::{
-    crypto::{SecretKey, encryption},
+    crypto::{self, SecretKey, encryption, naming, objects},
     format::{
         header::NamingConfig,
-        inode::{FILE, InodeBody},
+        inode::{FILE, InodeBody, Mutation},
     },
-    storage::s3::Connection,
+    storage::s3::{Connection, PutResult},
 };
 use std::{
     collections::HashMap,
@@ -134,7 +134,7 @@ impl Server {
         let volume = Arc::new(Volume {
             fs_id: [1; 16],
             root: [2; 16],
-            connection: Connection::test_client(&self.endpoint),
+            store: Arc::new(Connection::test_client(&self.endpoint)),
             prefix: "unit/".into(),
             master: SecretKey::generate().unwrap(),
             names: NamingConfig {
@@ -683,7 +683,7 @@ async fn truncated_chunk_download_does_not_cache_partial_plaintext_or_refresh_in
         reader.read(0, data.len()).await,
         Err(Error::Other(_))
     ));
-    assert!(reader.cached.is_empty());
+    assert!(reader.spool.is_cache_empty());
     assert_eq!(reader.base.etag, file.base.etag);
     assert_eq!(server.state.missing_gets.load(Ordering::SeqCst), 0);
     assert_eq!(reader.read(0, data.len()).await.unwrap(), data);
@@ -755,8 +755,8 @@ async fn failed_publication_does_not_delete_and_failed_deletion_does_not_fail_co
     assert_eq!(reopened.read(0, 3).await.unwrap(), b"new");
     // Cleanup is idempotent, including when the object is already absent.
     server.state.deny_delete.store(false, Ordering::SeqCst);
-    volume.connection.delete(&before[0]).await.unwrap();
-    volume.connection.delete(&before[0]).await.unwrap();
+    volume.store.delete(&before[0]).await.unwrap();
+    volume.store.delete(&before[0]).await.unwrap();
 }
 
 #[tokio::test]
@@ -892,13 +892,13 @@ async fn refresh_does_not_hide_a_background_upload_failure() {
     let mut local = volume.file(remote.base.clone(), &server.cache).unwrap();
     server.state.deny_chunks.store(true, Ordering::SeqCst);
     local.write(len as u64, &vec![8; 128 * 1024]).await.unwrap();
-    local.drain_uploads().await;
-    assert!(local.upload_error.is_some());
+    local.uploads.drain().await;
+    assert!(local.uploads.has_error());
     server.state.deny_chunks.store(false, Ordering::SeqCst);
     remote.write((len - 6) as u64, b"remote").await.unwrap();
     remote.commit().await.unwrap();
     assert_eq!(local.read((len - 6) as u64, 6).await.unwrap(), b"remote");
-    assert!(local.upload_error.is_some());
+    assert!(local.uploads.has_error());
     assert!(local.commit().await.is_err());
     assert_eq!(
         volume

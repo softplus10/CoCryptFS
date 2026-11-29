@@ -6,7 +6,10 @@ use crate::{
         header::{Algorithm, Header, NamingConfig},
         inode::{self, InodeBody, InodeContent, InodeObject},
     },
-    storage::s3::{Connection, ConnectionError, PutResult},
+    storage::{
+        ObjectStore,
+        s3::{ConnectionError, PutResult},
+    },
 };
 use std::{
     fmt,
@@ -42,6 +45,37 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// Clone errno-relevant variants for additional observers while preserving
+    /// raw OS error codes inside `Error::Other`.
+    pub(super) fn clone_preserving_errno(&self, context: &str) -> Self {
+        match self {
+            Self::Conflict => Self::Conflict,
+            Self::Exists => Self::Exists,
+            Self::Missing => Self::Missing,
+            Self::ChunkMissing => Self::ChunkMissing,
+            Self::NotDirectory => Self::NotDirectory,
+            Self::Invalid => Self::Invalid,
+            Self::TooLarge => Self::TooLarge,
+            Self::NotEmpty => Self::NotEmpty,
+            Self::Permission => Self::Permission,
+            Self::IsDirectory => Self::IsDirectory,
+            Self::Unsupported => Self::Unsupported,
+            Self::NoSpace => Self::NoSpace,
+            Self::NoMemory => Self::NoMemory,
+            Self::Other(source) => {
+                if let Some(code) = source
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|e| e.raw_os_error())
+                {
+                    Self::Other(std::io::Error::from_raw_os_error(code).into())
+                } else {
+                    Self::Other(format!("{context}: {source}").into())
+                }
+            }
+        }
+    }
+}
 impl From<ConnectionError> for Error {
     fn from(e: ConnectionError) -> Self {
         Self::Other(e)
@@ -68,7 +102,29 @@ impl From<tokio::task::JoinError> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+pub(super) const CAS_ATTEMPTS: u32 = 16;
+
+pub(super) async fn cas_backoff(attempt: u32) {
+    tokio::time::sleep(std::time::Duration::from_millis(
+        (5u64 << attempt.min(5)).min(160),
+    ))
+    .await;
+}
+
+pub(super) async fn retry_cas<T, F, Fut>(mut f: F) -> Result<T>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+{
+    for attempt in 0..CAS_ATTEMPTS {
+        if let Some(value) = f(attempt).await? {
+            return Ok(value);
+        }
+    }
+    Err(Error::Conflict)
+}
 mod directory_index;
+mod intervals;
 mod keys;
 pub use keys::{HeaderSession, RestoreOptions};
 mod file_index;
@@ -88,7 +144,7 @@ pub use session::FileSession;
 pub struct Volume {
     pub fs_id: [u8; 16],
     pub root: [u8; 16],
-    connection: Connection,
+    store: Arc<dyn ObjectStore>,
     prefix: String,
     master: SecretKey,
     names: NamingConfig,
@@ -146,9 +202,9 @@ impl Volume {
         loop {
             while jobs.len() < self.parallelism {
                 let Some(name) = names.next() else { break };
-                let connection = self.connection.clone();
+                let store = self.store.clone();
                 jobs.spawn(async move {
-                    if let Err(error) = connection.delete(&name).await {
+                    if let Err(error) = store.delete(&name).await {
                         log::warn!("retired object deletion failed for {name}: {error}");
                     }
                 });
@@ -162,13 +218,13 @@ impl Volume {
     }
     /// Change one selected keyslot with one exact header CAS.
     pub async fn change_key(
-        connection: Connection,
+        store: impl Into<Arc<dyn ObjectStore>>,
         prefix: &str,
         slot: Option<[u8; 16]>,
         old_password: &[u8],
         new_password: &[u8],
     ) -> Result<()> {
-        HeaderSession::open(connection, prefix)
+        HeaderSession::open(store, prefix)
             .await?
             .change_key(slot, old_password, new_password)
             .await
@@ -186,14 +242,14 @@ impl Volume {
         Ok(())
     }
     pub async fn format(
-        connection: Connection,
+        store: impl Into<Arc<dyn ObjectStore>>,
         prefix: String,
         password: &[u8],
         chunk_size: usize,
         parallelism: usize,
     ) -> Result<Arc<Self>> {
         Self::format_with_metadata(
-            connection,
+            store,
             prefix,
             password,
             chunk_size,
@@ -203,15 +259,16 @@ impl Volume {
         .await
     }
     pub async fn format_with_metadata(
-        connection: Connection,
+        store: impl Into<Arc<dyn ObjectStore>>,
         prefix: String,
         password: &[u8],
         chunk_size: usize,
         parallelism: usize,
         metadata: crate::format::metadata::Metadata,
     ) -> Result<Arc<Self>> {
+        let store = store.into();
         Self::validate_policy(&prefix, chunk_size, parallelism)?;
-        if connection
+        if store
             .get(&format!("{prefix}header"), crate::format::header::MAX_SIZE)
             .await?
             .is_some()
@@ -229,7 +286,7 @@ impl Volume {
         let volume = Arc::new(Self {
             fs_id: header.filesystem_id,
             root,
-            connection,
+            store,
             prefix,
             master: unlocked.master_key,
             names: unlocked.config.naming.clone(),
@@ -242,7 +299,7 @@ impl Volume {
             .create_inode(root, inode::DIRECTORY, metadata)
             .await?;
         match volume
-            .connection
+            .store
             .put(&format!("{}header", volume.prefix), header.encode()?, None)
             .await?
         {
@@ -251,21 +308,22 @@ impl Volume {
         }
     }
     pub async fn open(
-        connection: Connection,
+        store: impl Into<Arc<dyn ObjectStore>>,
         prefix: String,
         password: &[u8],
         slot: Option<[u8; 16]>,
         chunk_size: usize,
         parallelism: usize,
     ) -> Result<Arc<Self>> {
+        let store = store.into();
         Self::validate_policy(&prefix, chunk_size, parallelism)?;
-        let stored = connection
+        let stored = store
             .get(&format!("{prefix}header"), crate::format::header::MAX_SIZE)
             .await?
             .ok_or(Error::Missing)?;
         let header = Header::decode(&stored.bytes)?;
         Self::open_header(
-            connection,
+            store,
             prefix,
             password,
             slot,
@@ -276,7 +334,7 @@ impl Volume {
         .await
     }
     async fn open_header(
-        connection: Connection,
+        store: Arc<dyn ObjectStore>,
         prefix: String,
         password: &[u8],
         slot: Option<[u8; 16]>,
@@ -290,7 +348,7 @@ impl Volume {
         let volume = Arc::new(Self {
             fs_id: header.filesystem_id,
             root: unlocked.config.root_inode,
-            connection,
+            store,
             prefix,
             master: unlocked.master_key,
             names: unlocked.config.naming.clone(),
@@ -317,12 +375,12 @@ impl Volume {
         ))
     }
     pub async fn inode_etag(&self, id: [u8; 16]) -> Result<String> {
-        Ok(self.connection.head_etag(&self.inode_name(&id)?).await?)
+        Ok(self.store.head_etag(&self.inode_name(&id)?).await?)
     }
     pub async fn load(&self, id: [u8; 16]) -> Result<Loaded> {
         let name = self.inode_name(&id)?;
         let stored = self
-            .connection
+            .store
             .get(&name, inode::MAX_INODE_SIZE)
             .await?
             .ok_or(Error::Missing)?;
@@ -369,7 +427,7 @@ impl Volume {
             body,
         )?;
         match self
-            .connection
+            .store
             .put(&name, object.encode()?, expected)
             .await?
         {
@@ -421,15 +479,26 @@ impl Volume {
         loaded.etag = self.publish(&loaded, &loaded.body, None).await?;
         Ok(loaded)
     }
-    pub async fn list(&self, id: [u8; 16]) -> Result<Vec<Entry>> {
-        for _ in 0..16 {
+    pub(super) async fn read_consistent<T, F, Fut>(&self, id: [u8; 16], mut f: F) -> Result<T>
+    where
+        F: FnMut(Loaded) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        for _ in 0..CAS_ATTEMPTS {
             let loaded = self.load(id).await?;
-            match self.directory(&loaded).await {
-                Err(Error::ChunkMissing) if self.inode_etag(id).await? != loaded.etag => continue,
-                result => return Ok(result?.entries),
+            let etag = loaded.etag.clone();
+            match f(loaded).await {
+                Err(Error::ChunkMissing) if self.inode_etag(id).await? != etag => continue,
+                result => return result,
             }
         }
         Err(Error::Conflict)
+    }
+    pub async fn list(&self, id: [u8; 16]) -> Result<Vec<Entry>> {
+        self.read_consistent(id, |loaded| async move {
+            Ok(self.directory(&loaded).await?.entries)
+        })
+        .await
     }
     pub async fn update_metadata(
         &self,
@@ -439,17 +508,17 @@ impl Volume {
     ) -> Result<Loaded> {
         let baseline = self.load(id).await?;
         let desired = update.apply(&baseline.body.metadata, actor)?;
-        for _ in 0..16 {
+        retry_cas(|_| async {
             let mut loaded = match self.load_writable(id).await {
                 Ok(l) => l,
                 Err(Error::Conflict) => {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
+                    return Ok(None);
                 }
                 Err(e) => return Err(e),
             };
             if update.is_empty() {
-                return Ok(loaded);
+                return Ok(Some(loaded));
             }
             self.hydrate_file(&mut loaded).await?;
             let mut body = loaded.body.clone();
@@ -473,12 +542,12 @@ impl Volume {
                 },
             )?;
             match self.publish_file(&loaded, body).await {
-                Ok(next) => return Ok(next),
-                Err(Error::Conflict) => continue,
-                Err(e) => return Err(e),
+                Ok(next) => Ok(Some(next)),
+                Err(Error::Conflict) => Ok(None),
+                Err(e) => Err(e),
             }
-        }
-        Err(Error::Conflict)
+        })
+        .await
     }
     pub fn file(self: &Arc<Self>, loaded: Loaded, cache_dir: &Path) -> Result<FileSession> {
         if loaded.body.kind != inode::FILE {
@@ -512,42 +581,17 @@ impl Volume {
 /// Compact last-writer versions, not a bounded-age history. Old handles can
 /// still merge untouched ranges after arbitrarily many unrelated commits.
 fn record_mutation(body: &mut InodeBody, mut next: inode::Mutation) -> Result<()> {
-    next.ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (a, b) in next.ranges {
-        if let Some(last) = merged.last_mut()
-            && a <= last.1
-        {
-            last.1 = last.1.max(b);
-        } else {
-            merged.push((a, b));
-        }
-    }
-    next.ranges = merged;
+    let next_ranges = intervals::IntervalSet::from_ranges(next.ranges);
     for old in &mut body.mutations {
         if next.size_changed {
             old.size_changed = false;
         }
         old.attribute_fields &= !next.attribute_fields;
-        let mut remaining = Vec::new();
-        for &(a, b) in &old.ranges {
-            let mut cursor = a;
-            let first = next.ranges.partition_point(|&(_, end)| end <= a);
-            for &(x, y) in &next.ranges[first..] {
-                if x >= b {
-                    break;
-                }
-                if cursor < x {
-                    remaining.push((cursor, x));
-                }
-                cursor = cursor.max(y).min(b);
-            }
-            if cursor < b {
-                remaining.push((cursor, b));
-            }
-        }
-        old.ranges = remaining;
+        let mut remaining = intervals::IntervalSet::from_ranges(std::mem::take(&mut old.ranges));
+        remaining.subtract(&next_ranges);
+        old.ranges = remaining.into_vec();
     }
+    next.ranges = next_ranges.into_vec();
     body.mutations
         .retain(|m| !m.ranges.is_empty() || m.size_changed || m.attribute_fields != 0);
     body.mutations.push(next);

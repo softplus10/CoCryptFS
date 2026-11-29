@@ -12,27 +12,95 @@ use tokio::{runtime::Handle, sync::Notify, task::JoinSet};
 
 pub type Session = Arc<Mutex<FileSession>>;
 type Id = [u8; 16];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Idle,
+    Queued,
+    Running,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Active,
+    Stopping,
+    Stopped,
+}
+
+struct LatchedError {
+    error: Arc<Error>,
+    observed: bool,
+}
+
+impl LatchedError {
+    fn new(error: Error) -> Self {
+        Self {
+            error: Arc::new(error),
+            observed: false,
+        }
+    }
+
+    fn clone_error(&self) -> Error {
+        self.error.clone_preserving_errno("background writeback")
+    }
+}
+
 struct Entry {
     session: Weak<Mutex<FileSession>>,
     pending: Option<Session>,
     requested: u64,
     finished: u64,
-    running: bool,
+    run: RunState,
     explicit: bool,
-    queued: bool,
     waiters: usize,
-    error: Option<Arc<Error>>,
-    observed: bool,
+    failure: Option<LatchedError>,
     _memory: Memory,
 }
+
+impl Entry {
+    fn is_active_or_referenced(&self) -> bool {
+        self.pending.is_some()
+            || self.run == RunState::Running
+            || self.waiters != 0
+            || self.session.strong_count() != 0
+    }
+
+    fn can_prune(&self) -> bool {
+        self.pending.is_none()
+            && self.run == RunState::Idle
+            && self.waiters == 0
+            && self.session.strong_count() == 0
+    }
+
+    fn has_progress_pending(&self) -> bool {
+        self.run == RunState::Running
+            || (self.failure.is_none() && self.requested > self.finished)
+    }
+
+    fn enqueue_if_idle(&mut self, id: Id, ready: &mut VecDeque<Id>) {
+        if self.run == RunState::Idle {
+            self.run = RunState::Queued;
+            ready.push_back(id);
+        }
+    }
+}
+
 struct State {
     entries: HashMap<Id, Entry>,
     limit: usize,
-    stopping: bool,
-    stopped: bool,
+    lifecycle: Lifecycle,
     fatal: Option<Arc<Error>>,
     ready: VecDeque<Id>,
 }
+
+impl State {
+    fn fatal_error(&self) -> Option<Error> {
+        self.fatal
+            .as_ref()
+            .map(|e| e.clone_preserving_errno("background writeback"))
+    }
+}
+
 pub struct Writeback {
     state: Mutex<State>,
     changed: Notify,
@@ -40,39 +108,11 @@ pub struct Writeback {
     snapshots: Arc<Snapshots>,
 }
 
-// Error owns non-cloneable SDK sources. Preserve errno-relevant variants for
-// every observer, while retaining the original error in the queue until success.
-fn copy_error(error: &Error) -> Error {
-    match error {
-        Error::Conflict => Error::Conflict,
-        Error::Exists => Error::Exists,
-        Error::Missing => Error::Missing,
-        Error::ChunkMissing => Error::ChunkMissing,
-        Error::NotDirectory => Error::NotDirectory,
-        Error::Invalid => Error::Invalid,
-        Error::TooLarge => Error::TooLarge,
-        Error::NotEmpty => Error::NotEmpty,
-        Error::Permission => Error::Permission,
-        Error::IsDirectory => Error::IsDirectory,
-        Error::Unsupported => Error::Unsupported,
-        Error::NoSpace => Error::NoSpace,
-        Error::NoMemory => Error::NoMemory,
-        Error::Other(source) => {
-            if let Some(code) = source
-                .downcast_ref::<std::io::Error>()
-                .and_then(|e| e.raw_os_error())
-            {
-                Error::Other(std::io::Error::from_raw_os_error(code).into())
-            } else {
-                Error::Other(format!("background writeback: {source}").into())
-            }
-        }
-    }
-}
 struct Waiter {
     queue: Arc<Writeback>,
     id: Id,
 }
+
 impl Drop for Waiter {
     fn drop(&mut self) {
         let mut state = self.queue.state.lock().unwrap();
@@ -82,14 +122,14 @@ impl Drop for Waiter {
         Writeback::prune_one(&mut state, self.id);
     }
 }
+
 impl Writeback {
     pub fn new(resources: Arc<Resources>, snapshots: Arc<Snapshots>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 limit: 65_536,
-                stopping: false,
-                stopped: false,
+                lifecycle: Lifecycle::Active,
                 fatal: None,
                 ready: VecDeque::new(),
             }),
@@ -98,6 +138,7 @@ impl Writeback {
             snapshots,
         })
     }
+
     pub fn set_limit(&self, limit: usize) -> Result<()> {
         if limit < 2 {
             return Err(Error::Invalid);
@@ -110,32 +151,30 @@ impl Writeback {
         state.limit = limit;
         Ok(())
     }
+
     fn prune(state: &mut State) {
-        state.entries.retain(|_, e| {
-            e.pending.is_some() || e.running || e.waiters != 0 || e.session.strong_count() != 0
-        });
+        state
+            .entries
+            .retain(|_, e| e.is_active_or_referenced());
     }
+
     fn prune_one(state: &mut State, id: Id) {
-        if state.entries.get(&id).is_some_and(|e| {
-            e.pending.is_none()
-                && !e.running
-                && !e.queued
-                && e.waiters == 0
-                && e.session.strong_count() == 0
-        }) {
+        if state.entries.get(&id).is_some_and(Entry::can_prune) {
             state.entries.remove(&id);
         }
     }
+
     /// Pair with dropping the last external session reference. Either this or
     /// worker completion removes clean bookkeeping, regardless of the race.
     pub fn forget_closed(&self, id: Id) {
         Self::prune_one(&mut self.state.lock().unwrap(), id);
     }
+
     /// Reserve queue bookkeeping before an open can accept writes. Only weak
     /// ownership is needed until a flush/release schedules the inode.
     pub fn track(&self, id: Id, session: &Session) -> Result<Session> {
         let mut state = self.state.lock().unwrap();
-        if state.stopping {
+        if state.lifecycle != Lifecycle::Active {
             return Err(Error::Other("mount is shutting down".into()));
         }
         Self::prune_one(&mut state, id);
@@ -162,68 +201,63 @@ impl Writeback {
                 pending: None,
                 requested: 0,
                 finished: 0,
-                running: false,
+                run: RunState::Idle,
                 explicit: false,
-                queued: false,
                 waiters: 0,
-                error: None,
-                observed: false,
+                failure: None,
                 _memory: memory,
             },
         );
         Ok(session.clone())
     }
+
     /// Does not acquire the inode mutex or wait for network I/O. Known failures
     /// stay latched; another close must not silently retry a failed generation.
     pub fn submit(&self, id: Id, session: &Session) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        if let Some(error) = &state.fatal {
-            return Err(copy_error(error));
+        if let Some(error) = state.fatal_error() {
+            return Err(error);
         }
-        if state.stopping {
+        if state.lifecycle != Lifecycle::Active {
             return Err(Error::Other("mount is shutting down".into()));
         }
-        let entry = state.entries.get_mut(&id).ok_or(Error::Missing)?;
+        let State { entries, ready, .. } = &mut *state;
+        let entry = entries.get_mut(&id).ok_or(Error::Missing)?;
         entry.pending = Some(session.clone());
-        if let Some(error) = &entry.error {
-            return Err(copy_error(error));
+        if let Some(failure) = &entry.failure {
+            return Err(failure.clone_error());
         }
         entry.requested = entry.requested.checked_add(1).ok_or(Error::TooLarge)?;
-        if !entry.running && !entry.queued {
-            entry.queued = true;
-            state.ready.push_back(id);
-        }
+        entry.enqueue_if_idle(id, ready);
         drop(state);
         self.changed.notify_waiters();
         Ok(())
     }
+
     pub async fn sync(self: &Arc<Self>, id: Id) -> Result<()> {
         let target = {
             let mut state = self.state.lock().unwrap();
-            if state.stopping {
+            if state.lifecycle != Lifecycle::Active {
                 return Err(Error::Other("mount is shutting down".into()));
             }
-            if let Some(error) = &state.fatal {
-                return Err(copy_error(error));
+            if let Some(error) = state.fatal_error() {
+                return Err(error);
             }
-            let entry = state.entries.get_mut(&id).ok_or(Error::Missing)?;
-            if let Some(error) = &entry.error
-                && !entry.observed
+            let State { entries, ready, .. } = &mut *state;
+            let entry = entries.get_mut(&id).ok_or(Error::Missing)?;
+            if let Some(failure) = &mut entry.failure
+                && !failure.observed
             {
-                entry.observed = true;
-                return Err(copy_error(error));
+                failure.observed = true;
+                return Err(failure.clone_error());
             }
-            entry.error = None;
-            entry.observed = false;
+            entry.failure = None;
             entry.pending = Some(entry.session.upgrade().ok_or(Error::Missing)?);
             entry.requested = entry.requested.checked_add(1).ok_or(Error::TooLarge)?;
             entry.explicit = true;
             entry.waiters += 1;
             let target = entry.requested;
-            if !entry.running && !entry.queued {
-                entry.queued = true;
-                state.ready.push_back(id);
-            }
+            entry.enqueue_if_idle(id, ready);
             target
         };
         let _waiter = Waiter {
@@ -237,13 +271,13 @@ impl Writeback {
             changed.as_mut().enable();
             {
                 let mut state = self.state.lock().unwrap();
-                if let Some(error) = &state.fatal {
-                    return Err(copy_error(error));
+                if let Some(error) = state.fatal_error() {
+                    return Err(error);
                 }
                 let entry = state.entries.get_mut(&id).ok_or(Error::Missing)?;
-                if let Some(error) = &entry.error {
-                    entry.observed = true;
-                    return Err(copy_error(error));
+                if let Some(failure) = &mut entry.failure {
+                    failure.observed = true;
+                    return Err(failure.clone_error());
                 }
                 if entry.finished >= target {
                     return Ok(());
@@ -252,6 +286,7 @@ impl Writeback {
             changed.await;
         }
     }
+
     /// Mount-wide explicit barrier, including closed inodes retained by errors.
     pub async fn sync_all(self: &Arc<Self>) -> Result<()> {
         let sessions: Vec<_> = self
@@ -270,6 +305,7 @@ impl Writeback {
         }
         first.map_or(Ok(()), Err)
     }
+
     /// Used only after a resource reservation rejected a write before accepting
     /// bytes. Callers release their inode mutex before waiting on other work.
     pub async fn wait_for_progress(&self) -> bool {
@@ -279,11 +315,8 @@ impl Writeback {
         {
             let state = self.state.lock().unwrap();
             if state.fatal.is_some()
-                || state.stopped
-                || !state
-                    .entries
-                    .values()
-                    .any(|e| e.running || (e.error.is_none() && e.requested > e.finished))
+                || state.lifecycle == Lifecycle::Stopped
+                || !state.entries.values().any(Entry::has_progress_pending)
             {
                 return false;
             }
@@ -291,27 +324,24 @@ impl Writeback {
         changed.await;
         true
     }
+
     /// Stop admission and drain queued work. Failed entries are reported without
     /// automatic retry. The mount process can inspect shutdown_result afterward.
     pub async fn shutdown(&self) -> Result<()> {
         {
             let mut state = self.state.lock().unwrap();
-            if !state.stopping {
-                state.stopping = true;
-                let mut ready = Vec::new();
-                for (id, entry) in &mut state.entries {
-                    if entry.error.is_none()
+            if state.lifecycle == Lifecycle::Active {
+                state.lifecycle = Lifecycle::Stopping;
+                let State { entries, ready, .. } = &mut *state;
+                for (&id, entry) in entries.iter_mut() {
+                    if entry.failure.is_none()
                         && let Some(session) = entry.session.upgrade()
                     {
                         entry.pending = Some(session);
                         entry.requested = entry.requested.checked_add(1).ok_or(Error::TooLarge)?;
-                        if !entry.running && !entry.queued {
-                            entry.queued = true;
-                            ready.push(*id);
-                        }
+                        entry.enqueue_if_idle(id, ready);
                     }
                 }
-                state.ready.extend(ready);
             }
         }
         self.changed.notify_waiters();
@@ -319,25 +349,27 @@ impl Writeback {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.state.lock().unwrap().stopped {
+            if self.state.lock().unwrap().lifecycle == Lifecycle::Stopped {
                 return self.shutdown_result();
             }
             changed.await;
         }
     }
+
     pub fn shutdown_result(&self) -> Result<()> {
         let state = self.state.lock().unwrap();
-        if !state.stopped {
+        if state.lifecycle != Lifecycle::Stopped {
             return Err(Error::Other("writeback was not drained".into()));
         }
-        if let Some(error) = &state.fatal {
-            return Err(copy_error(error));
+        if let Some(error) = state.fatal_error() {
+            return Err(error);
         }
-        if let Some(error) = state.entries.values().find_map(|e| e.error.as_ref()) {
-            return Err(copy_error(error));
+        if let Some(failure) = state.entries.values().find_map(|e| e.failure.as_ref()) {
+            return Err(failure.clone_error());
         }
         Ok(())
     }
+
     /// One coordinator and a bounded set of blocking jobs. Inode mutexes never
     /// block Tokio's async workers, which must keep chunk uploads making progress.
     pub async fn run(self: Arc<Self>, runtime: Handle, parallelism: usize) {
@@ -352,8 +384,7 @@ impl Writeback {
                     state.ready.pop_front().and_then(|id| {
                         let e = state.entries.get_mut(&id)?;
                         let session = e.pending.as_ref()?.clone();
-                        e.queued = false;
-                        e.running = true;
+                        e.run = RunState::Running;
                         let explicit = std::mem::take(&mut e.explicit);
                         Some((id, e.requested, explicit, session))
                     })
@@ -384,8 +415,8 @@ impl Writeback {
             }
             {
                 let mut state = self.state.lock().unwrap();
-                if state.stopping && jobs.is_empty() {
-                    state.stopped = true;
+                if state.lifecycle == Lifecycle::Stopping && jobs.is_empty() {
+                    state.lifecycle = Lifecycle::Stopped;
                     drop(state);
                     self.changed.notify_waiters();
                     return;
@@ -401,25 +432,24 @@ impl Writeback {
                     let mut state = self.state.lock().unwrap();
                     match result {
                         Some(Ok((id, target, result))) => {
-                            if let Some(entry) = state.entries.get_mut(&id) {
-                                entry.running = false;
+                            let State { entries, ready, .. } = &mut *state;
+                            if let Some(entry) = entries.get_mut(&id) {
+                                entry.run = RunState::Idle;
                                 entry.finished = target;
                                 if let Err(error) = result {
                                     log::error!("background inode commit failed ({id:02x?}): {error:?}");
-                                    entry.error = Some(Arc::new(error));
-                                    entry.observed = false;
+                                    entry.failure = Some(LatchedError::new(error));
                                 } else if entry.finished >= entry.requested {
                                     entry.pending = None;
                                 } else {
-                                    entry.queued = true;
-                                    state.ready.push_back(id);
+                                    entry.enqueue_if_idle(id, ready);
                                 }
                             }
                             Self::prune_one(&mut state, id);
                         },
                         _ => {
                             state.fatal = Some(Arc::new(Error::Other("writeback coordinator lost a worker".into())));
-                            state.stopped = true;
+                            state.lifecycle = Lifecycle::Stopped;
                             drop(state);
                             self.changed.notify_waiters();
                             return;

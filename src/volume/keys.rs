@@ -6,12 +6,13 @@ use crate::{
         header::{Header, MAX_SIZE},
         inode,
     },
-    storage::s3::{Connection, PutResult},
+    storage::{ObjectStore, s3::PutResult},
 };
+use std::sync::Arc;
 
 /// A bounded, structurally valid header snapshot. It is untrusted until unlocked.
 pub struct HeaderSession {
-    connection: Connection,
+    store: Arc<dyn ObjectStore>,
     name: String,
     header: Header,
     bytes: Vec<u8>,
@@ -42,10 +43,11 @@ pub(super) fn select_slot(header: &Header, slot: Option<[u8; 16]>) -> Result<[u8
 }
 
 impl HeaderSession {
-    pub async fn open(connection: Connection, prefix: &str) -> Result<Self> {
+    pub async fn open(store: impl Into<Arc<dyn ObjectStore>>, prefix: &str) -> Result<Self> {
+        let store = store.into();
         Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
         let name = format!("{prefix}header");
-        let stored = connection
+        let stored = store
             .get(&name, MAX_SIZE)
             .await?
             .ok_or(Error::Missing)?;
@@ -53,7 +55,7 @@ impl HeaderSession {
             header: Header::decode(&stored.bytes)?,
             bytes: stored.bytes,
             etag: stored.etag,
-            connection,
+            store,
             name,
         })
     }
@@ -74,7 +76,7 @@ impl HeaderSession {
     async fn publish(&mut self, next: Header) -> Result<()> {
         let bytes = next.encode()?;
         match self
-            .connection
+            .store
             .put(&self.name, bytes.clone(), Some(&self.etag))
             .await?
         {
@@ -133,12 +135,13 @@ impl HeaderSession {
     /// Caller must stop all clients first. Authenticate the backup and the root
     /// at the destination prefix before any write, including missing/corrupt headers.
     pub async fn restore(
-        connection: Connection,
+        store: impl Into<Arc<dyn ObjectStore>>,
         prefix: &str,
         bytes: Vec<u8>,
         password: &[u8],
         options: RestoreOptions,
     ) -> Result<()> {
+        let store = store.into();
         Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
         let header = Header::decode(&bytes)?;
         if header.filesystem_id != options.expected_filesystem_id {
@@ -147,7 +150,7 @@ impl HeaderSession {
             ));
         }
         let name = format!("{prefix}header");
-        let current = connection.get(&name, MAX_SIZE).await?;
+        let current = store.get(&name, MAX_SIZE).await?;
         match (&current, &options.expected_etag) {
             (Some(_), None) => return Err(Error::Exists),
             (Some(current), Some(etag)) if current.etag != *etag => return Err(Error::Conflict),
@@ -164,7 +167,7 @@ impl HeaderSession {
         }
         // Root names and AEAD bind the backup to this volume and full S3 prefix.
         Volume::open_header(
-            connection.clone(),
+            store.clone(),
             prefix.into(),
             password,
             options.slot,
@@ -173,7 +176,7 @@ impl HeaderSession {
             header,
         )
         .await?;
-        match connection
+        match store
             .put(&name, bytes, options.expected_etag.as_deref())
             .await?
         {

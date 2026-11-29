@@ -297,9 +297,9 @@ async fn directory_batches_are_bounded_and_usage_never_downloads_inodes() {
     assert_eq!(batch[0].name, "item-03001");
     assert!(server.state.get_requests.load(Ordering::SeqCst) - before < 9);
     let gets = server.state.get_requests.load(Ordering::SeqCst);
-    let first = v.connection.usage("unit/", 100_000).await.unwrap();
+    let first = v.store.usage("unit/", 100_000).await.unwrap();
     let lists = server.state.list_requests.load(Ordering::SeqCst);
-    let cached = v.connection.usage("unit/", 100_000).await.unwrap();
+    let cached = v.store.usage("unit/", 100_000).await.unwrap();
     assert_eq!(first.bytes, cached.bytes);
     assert_eq!(server.state.list_requests.load(Ordering::SeqCst), lists);
     assert_eq!(server.state.get_requests.load(Ordering::SeqCst), gets);
@@ -410,14 +410,14 @@ async fn exhausted_metadata_budget_does_not_change_sparse_layout_before_acceptan
             spool_bytes: 1024 * 1024,
         })
         .unwrap();
-    let before = f.holes.clone();
+    let before = f.edits.holes.clone();
     let usage = v.resources.usage().0;
     let full = v.resources.memory(3 * 1024 * 1024 - usage - 512).unwrap();
     assert!(matches!(
         f.write(4096, b"rejected").await,
         Err(Error::NoMemory)
     ));
-    assert_eq!(f.holes, before);
+    assert_eq!(f.edits.holes, before);
     assert!(!f.is_dirty());
     drop(full);
     f.write(4096, b"accepted").await.unwrap();

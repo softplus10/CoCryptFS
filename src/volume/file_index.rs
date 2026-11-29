@@ -47,7 +47,7 @@ impl Volume {
         } else {
             let name = self.file_page_name(l, c)?;
             let stored = self
-                .connection
+                .store
                 .get(&name, c.len as usize + 64)
                 .await?
                 .ok_or(Error::ChunkMissing)?;
@@ -278,7 +278,7 @@ impl Volume {
         child.validate()?;
         let name = self.file_page_name(l, &child)?;
         let bytes = objects::seal_chunk(&l.key, &self.fs_id, &name, &l.suite, &plain)?;
-        match self.connection.put(&name, bytes, None).await? {
+        match self.store.put(&name, bytes, None).await? {
             PutResult::Applied(_) => {}
             PutResult::Conflict => return Err(Error::Conflict),
         }

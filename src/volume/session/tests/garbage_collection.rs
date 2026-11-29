@@ -204,17 +204,17 @@ async fn offline_gc_rechecks_inventory_and_checks_candidate_etags_before_deletio
     ));
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 0);
     assert!(
-        v.connection
+        v.store
             .delete_checked(&unused, "\"orphan\"")
             .await
             .is_err()
     );
     assert!(server.state.objects.lock().unwrap().contains_key(&unused));
-    v.connection
+    v.store
         .delete_checked(&unused, "\"concurrent-change\"")
         .await
         .unwrap();
-    v.connection.delete(&unused).await.unwrap();
+    v.store.delete(&unused).await.unwrap();
 }
 
 #[tokio::test]

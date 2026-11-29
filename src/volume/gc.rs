@@ -70,7 +70,7 @@ impl Volume {
         let mut token = None;
         loop {
             let page = self
-                .connection
+                .store
                 .list_page(&self.prefix, token.as_deref())
                 .await?;
             for object in page.objects {
@@ -97,7 +97,7 @@ impl Volume {
     pub async fn collect_garbage(&self, options: GcOptions) -> Result<GcReport> {
         let header_key = format!("{}header", self.prefix);
         let stored = self
-            .connection
+            .store
             .get(&header_key, crate::format::header::MAX_SIZE)
             .await?
             .ok_or(Error::Missing)?;
@@ -205,10 +205,10 @@ impl Volume {
         if options.delete {
             let mut jobs = tokio::task::JoinSet::new();
             for object in candidates {
-                let connection = self.connection.clone();
+                let store = self.store.clone();
                 let object = object.clone();
                 jobs.spawn(async move {
-                    connection.delete_checked(&object.key, &object.etag).await
+                    store.delete_checked(&object.key, &object.etag).await
                         .map_err(|e| Error::Other(format!("GC delete failed for {}: {e}; earlier deletions may have completed", object.key).into()))?;
                     Ok::<_, Error>(object.size)
                 });

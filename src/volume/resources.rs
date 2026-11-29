@@ -105,14 +105,14 @@ impl Drop for Memory {
 }
 pub(super) struct Spool {
     resources: Arc<Resources>,
-    ranges: Vec<(u64, u64)>,
+    ranges: super::intervals::IntervalSet,
     bytes: u64,
 }
 impl Spool {
     pub fn new(resources: Arc<Resources>) -> Self {
         Self {
             resources,
-            ranges: vec![],
+            ranges: super::intervals::IntervalSet::new(),
             bytes: 0,
         }
     }
@@ -128,37 +128,20 @@ impl Spool {
             }
             let start = start / block * block;
             let end = end.checked_add(block - 1).ok_or(Error::TooLarge)? / block * block;
-            ranges.push((start, end));
+            ranges.insert(start, end);
         }
-        ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = vec![];
-        for (a, b) in ranges {
-            if let Some(last) = merged.last_mut()
-                && a <= last.1
-            {
-                last.1 = last.1.max(b);
-            } else {
-                merged.push((a, b));
-            }
-        }
-        let bytes = merged.iter().map(|(a, b)| b - a).sum();
+        let bytes = ranges.total_len();
         self.resources.spool(bytes - self.bytes)?;
-        self.ranges = merged;
+        self.ranges = ranges;
         self.bytes = bytes;
         Ok(())
     }
     pub fn truncate(&mut self, size: u64) {
         let end = size.saturating_add(4095) / 4096 * 4096;
-        let mut ranges = vec![];
-        for &(a, b) in &self.ranges {
-            if a < end {
-                ranges.push((a, b.min(end)));
-            }
-        }
-        let bytes = ranges.iter().map(|(a, b)| b - a).sum();
+        self.ranges.truncate(end);
+        let bytes = self.ranges.total_len();
         self.resources.state.lock().unwrap().spool -= self.bytes - bytes;
         self.bytes = bytes;
-        self.ranges = ranges;
     }
     pub fn clear(&mut self) {
         self.resources.state.lock().unwrap().spool -= self.bytes;
