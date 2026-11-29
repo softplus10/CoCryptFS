@@ -2,6 +2,8 @@
 pub mod development;
 mod directory;
 mod file;
+mod handles;
+mod inodes;
 mod permissions;
 mod state;
 use fuser::*;

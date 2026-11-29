@@ -18,7 +18,7 @@ impl S3Filesystem {
         name: &OsStr,
         reply: ReplyEntry,
     ) {
-        let result = (|| {
+        reply_entry(reply, None, || {
             let node = self.node(parent)?;
             let name = name.to_str().ok_or(Error::Invalid)?;
             let entry = self
@@ -31,19 +31,7 @@ impl S3Filesystem {
                 self.forget_node(ino, 1);
             }
             result
-        })();
-        match result {
-            Ok(attr) => reply.entry(
-                if attr.kind == FileType::Directory {
-                    &DIRECTORY_TTL
-                } else {
-                    &TTL
-                },
-                &attr,
-                Generation(0),
-            ),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_mkdir(
         &self,
@@ -55,7 +43,7 @@ impl S3Filesystem {
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        let result = (|| {
+        reply_entry(reply, Some(&TTL), || {
             let p = self.node(parent)?;
             let name = name.to_str().ok_or(Error::Invalid)?;
             let loaded = self
@@ -86,11 +74,7 @@ impl S3Filesystem {
                 loaded.body.nlink,
                 allocation_size(&loaded.body),
             )
-        })();
-        match result {
-            Ok(a) => reply.entry(&TTL, &a, Generation(0)),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_unlink(
         &self,
@@ -99,29 +83,21 @@ impl S3Filesystem {
         name: &OsStr,
         reply: ReplyEmpty,
     ) {
-        let result = (|| {
+        reply_empty(reply, || {
             let p = self.node(parent)?;
             self.runtime.block_on(
                 self.volume
                     .unlink(p.id, name.to_str().ok_or(Error::Invalid)?),
             )
-        })();
-        match result {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_rmdir(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let result = (|| {
+        reply_empty(reply, || {
             self.runtime.block_on(
                 self.volume
                     .rmdir(self.node(parent)?.id, name.to_str().ok_or(Error::Invalid)?),
             )
-        })();
-        match result {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_rename(
         &self,
@@ -132,7 +108,7 @@ impl S3Filesystem {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let result = (|| {
+        reply_empty(reply, || {
             if flags.bits() & !libc::RENAME_NOREPLACE != 0 {
                 return Err(Error::Unsupported);
             }
@@ -143,11 +119,7 @@ impl S3Filesystem {
                 newname.to_str().ok_or(Error::Invalid)?,
                 flags.bits() != 0,
             ))
-        })();
-        match result {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_link(
         &self,
@@ -156,7 +128,7 @@ impl S3Filesystem {
         name: &OsStr,
         reply: ReplyEntry,
     ) {
-        let result = (|| {
+        reply_entry(reply, Some(&TTL), || {
             let l = self.runtime.block_on(self.volume.link(
                 self.node(ino)?.id,
                 self.node(parent)?.id,
@@ -171,11 +143,7 @@ impl S3Filesystem {
                 },
             )?;
             self.getattr_inner(number)
-        })();
-        match result {
-            Ok(a) => reply.entry(&TTL, &a, Generation(0)),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_symlink(
         &self,
@@ -186,7 +154,7 @@ impl S3Filesystem {
         reply: ReplyEntry,
     ) {
         use std::os::unix::ffi::OsStrExt;
-        let result = (|| {
+        reply_entry(reply, Some(&TTL), || {
             let name = name.to_str().ok_or(Error::Invalid)?;
             let l = self.runtime.block_on(self.volume.symlink(
                 self.node(parent)?.id,
@@ -203,21 +171,13 @@ impl S3Filesystem {
                 },
             )?;
             self.getattr_inner(number)
-        })();
-        match result {
-            Ok(a) => reply.entry(&TTL, &a, Generation(0)),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_readlink(&self, ino: INodeNo, reply: ReplyData) {
-        let result = (|| {
+        reply_data(reply, || {
             self.runtime
                 .block_on(self.volume.readlink(self.node(ino)?.id))
-        })();
-        match result {
-            Ok(b) => reply.data(&b),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_opendir(
         &self,
@@ -226,34 +186,15 @@ impl S3Filesystem {
         _flags: OpenFlags,
         reply: ReplyOpen,
     ) {
-        let result = (|| {
+        reply_open(reply, FopenFlags::empty(), || {
             let node = self.node(ino)?;
             let loaded = self.runtime.block_on(self.volume.load(node.id))?;
             if loaded.body.kind != inode::DIRECTORY {
                 return Err(Error::NotDirectory);
             }
             let memory = std::sync::Arc::new(self.volume.resources.memory(1280)?);
-            self.pin_node(ino)?;
-            let mut s = self.state.lock().unwrap();
-            let fh = s.next_handle;
-            s.next_handle += 1;
-            s.directories.insert(
-                fh,
-                DirCursor {
-                    id: node.id,
-                    ino,
-                    parent: INodeNo(node.parent),
-                    offset: 0,
-                    after: None,
-                    _memory: memory,
-                },
-            );
-            Ok::<_, Error>(FileHandle(fh))
-        })();
-        match result {
-            Ok(fh) => reply.opened(fh, FopenFlags::empty()),
-            Err(e) => reply.error(errno(e)),
-        }
+            self.open_dir_handle(ino, &node, memory)
+        });
     }
     pub(super) fn handle_readdir(
         &self,
@@ -265,14 +206,7 @@ impl S3Filesystem {
     ) {
         let mut reply = Some(reply);
         let result = (|| {
-            let mut cursor = self
-                .state
-                .lock()
-                .unwrap()
-                .directories
-                .get(&fh.0)
-                .cloned()
-                .ok_or(Error::Missing)?;
+            let mut cursor = self.dir_cursor(fh)?;
             if cursor.offset != offset {
                 cursor.offset = 0;
                 cursor.after = None;
@@ -311,7 +245,7 @@ impl S3Filesystem {
                     .unwrap()
                     .add(ino, cursor.offset + 1, FileType::Directory, name)
                 {
-                    self.state.lock().unwrap().directories.insert(fh.0, cursor);
+                    self.save_dir_cursor(fh, cursor);
                     reply.take().unwrap().ok();
                     return Ok(());
                 }
@@ -335,7 +269,7 @@ impl S3Filesystem {
                 cursor.offset += 1;
                 cursor.after = Some(entry.name);
             }
-            self.state.lock().unwrap().directories.insert(fh.0, cursor);
+            self.save_dir_cursor(fh, cursor);
             reply.take().unwrap().ok();
             Ok::<_, Error>(())
         })();
@@ -356,14 +290,7 @@ impl S3Filesystem {
         // unreturned references refundable if a later attribute fails.
         let mut registered = Vec::new();
         let result = (|| {
-            let mut cursor = self
-                .state
-                .lock()
-                .unwrap()
-                .directories
-                .get(&fh.0)
-                .cloned()
-                .ok_or(Error::Missing)?;
+            let mut cursor = self.dir_cursor(fh)?;
             if cursor.offset != offset {
                 cursor.offset = 0;
                 cursor.after = None;
@@ -405,7 +332,7 @@ impl S3Filesystem {
                     &attr,
                     Generation(0),
                 ) {
-                    self.state.lock().unwrap().directories.insert(fh.0, cursor);
+                    self.save_dir_cursor(fh, cursor);
                     reply.take().unwrap().ok();
                     return Ok(());
                 }
@@ -458,7 +385,7 @@ impl S3Filesystem {
                 cursor.offset += 1;
                 cursor.after = Some(entry.name);
             }
-            self.state.lock().unwrap().directories.insert(fh.0, cursor);
+            self.save_dir_cursor(fh, cursor);
             reply.take().unwrap().ok();
             Ok::<_, Error>(())
         })();
@@ -477,10 +404,7 @@ impl S3Filesystem {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        let cursor = self.state.lock().unwrap().directories.remove(&fh.0);
-        if let Some(cursor) = cursor {
-            self.unpin_node(cursor.ino);
-        }
+        self.release_dir_handle(fh);
         reply.ok();
     }
     pub(super) fn handle_fsyncdir(

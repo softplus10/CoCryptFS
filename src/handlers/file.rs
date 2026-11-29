@@ -18,23 +18,15 @@ impl S3Filesystem {
         _fh: Option<FileHandle>,
         reply: ReplyAttr,
     ) {
-        match if self.node(ino).is_ok_and(|n| n.kind == inode::FILE)
-            && let Some(fh) = _fh
-        {
-            self.getattr_handle(ino, fh)
-        } else {
-            self.getattr_inner(ino)
-        } {
-            Ok(a) => reply.attr(
-                if a.kind == FileType::Directory {
-                    &DIRECTORY_TTL
-                } else {
-                    &TTL
-                },
-                &a,
-            ),
-            Err(e) => reply.error(errno(e)),
-        }
+        reply_attr(reply, None, || {
+            if self.node(ino).is_ok_and(|n| n.kind == inode::FILE)
+                && let Some(fh) = _fh
+            {
+                self.getattr_handle(ino, fh)
+            } else {
+                self.getattr_inner(ino)
+            }
+        });
     }
     pub(super) fn handle_create(
         &self,
@@ -110,10 +102,9 @@ impl S3Filesystem {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        match self.add_handle(ino, None, _flags) {
-            Ok(fh) => reply.opened(fh, FopenFlags::FOPEN_DIRECT_IO),
-            Err(e) => reply.error(errno(e)),
-        }
+        reply_open(reply, FopenFlags::FOPEN_DIRECT_IO, || {
+            self.add_handle(ino, None, _flags)
+        });
     }
     pub(super) fn handle_read(
         &self,
@@ -151,7 +142,7 @@ impl S3Filesystem {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let result = (|| {
+        reply_write(reply, || {
             // Mapped page writeback is positioned I/O, even if its chosen file
             // handle was opened O_APPEND/O_SYNC. The following FSYNC, including
             // msync(MS_SYNC), supplies the commit barrier for mapped writes.
@@ -193,13 +184,9 @@ impl S3Filesystem {
                     drop(session);
                     self.runtime.block_on(self.writeback.sync(id))?;
                 }
-                return Ok::<_, Error>(n);
+                return Ok(n);
             }
-        })();
-        match result {
-            Ok(n) => reply.written(n as u32),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
     pub(super) fn handle_flush(
         &self,
@@ -209,10 +196,7 @@ impl S3Filesystem {
         _owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        match self.flush(fh) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno(e)),
-        }
+        reply_empty(reply, || self.flush(fh));
     }
     pub(super) fn handle_fsync(
         &self,
@@ -222,10 +206,7 @@ impl S3Filesystem {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        match self.commit(fh) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno(e)),
-        }
+        reply_empty(reply, || self.commit(fh));
     }
     pub(super) fn handle_release(
         &self,
@@ -263,7 +244,7 @@ impl S3Filesystem {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }
-        let result = (|| {
+        reply_attr(reply, Some(&TTL), || {
             let actor = super::permissions::actor(_req, gid)?;
             let time = |t: Option<TimeOrNow>| -> Result<Option<Timestamp>, Error> {
                 Ok(match t {
@@ -337,10 +318,6 @@ impl S3Filesystem {
             drop(s);
             self.writeback.forget_closed(node.id);
             Ok(attr)
-        })();
-        match result {
-            Ok(a) => reply.attr(&TTL, &a),
-            Err(e) => reply.error(errno(e)),
-        }
+        });
     }
 }
