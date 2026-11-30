@@ -268,7 +268,7 @@ async fn mount_budgets_preserve_dirty_data_release_spool_and_fail_before_publica
     drop(guard);
 }
 #[tokio::test]
-async fn directory_batches_are_bounded_and_usage_never_downloads_inodes() {
+async fn directory_batches_are_bounded() {
     let server = Server::new();
     let (v, _) = server.file().await;
     v.create_inode(v.root, inode::DIRECTORY, Default::default())
@@ -296,13 +296,6 @@ async fn directory_batches_are_bounded_and_usage_never_downloads_inodes() {
     assert_eq!(batch.len(), 64);
     assert_eq!(batch[0].name, "item-03001");
     assert!(server.state.get_requests.load(Ordering::SeqCst) - before < 9);
-    let gets = server.state.get_requests.load(Ordering::SeqCst);
-    let first = v.store.usage("unit/", 100_000).await.unwrap();
-    let lists = server.state.list_requests.load(Ordering::SeqCst);
-    let cached = v.store.usage("unit/", 100_000).await.unwrap();
-    assert_eq!(first.bytes, cached.bytes);
-    assert_eq!(server.state.list_requests.load(Ordering::SeqCst), lists);
-    assert_eq!(server.state.get_requests.load(Ordering::SeqCst), gets);
 }
 
 #[tokio::test]

@@ -129,6 +129,32 @@ mod tests {
         assert!(matches!(cli.command, Command::Gc(_)));
     }
     #[test]
+    fn capacity_is_display_only_and_delta_usage_is_unavailable() {
+        let mount = [
+            "cocryptfs",
+            "mount",
+            "/mnt",
+            "--bucket",
+            "b",
+            "--cache-dir",
+            "/cache",
+        ];
+        assert!(Cli::try_parse_from(mount.into_iter().chain(["--capacity-gib", "1024"])).is_ok());
+        assert!(Cli::try_parse_from(mount.into_iter().chain(["--capacity-gib", "0"])).is_err());
+        assert!(Cli::try_parse_from(mount.into_iter().chain(["--usage-mode", "delta"])).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "cocryptfs",
+                "usage-checkpoint",
+                "--bucket",
+                "b",
+                "--offline"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn key_commands_require_valid_uuids_and_restore_requires_offline_mode() {
         let slot = "7fe5dd55-4941-4ceb-a1f7-a5b03256c812";
         for command in ["add-key", "change-key"] {

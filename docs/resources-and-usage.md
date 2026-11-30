@@ -10,6 +10,7 @@ Different mounts have independent budgets; these options are not a volume quota.
 | `--spool-mib` | 4096 | Resident anonymous spool ranges across all files |
 | `--s3-requests` | 64 | Total concurrent S3 operations across the shared client |
 | `--max-cached-inodes` | 65536 | FUSE inode registry and tracked writeback sessions |
+| `--capacity-gib` | 1048576 (1 PiB) | Virtual display capacity only; never gates writes |
 
 `--parallelism` still bounds each file pipeline. The shared S3 request budget
 reserves up to four slots for metadata/control operations, separately from data
@@ -64,22 +65,40 @@ cocryptfs s3 usage --prefix test/
 With the normal S3 environment configured, this read-only command sums current
 object sizes from paginated ListObjectsV2 responses. It does not GET inode or data
 bodies and performs no PUT. `--max-objects` defaults to 1,000,000 and aborts rather
-than returning a partial total. The shared connection caches its most recent
-prefix result for 60 seconds; separate CLI invocations create fresh connections.
+than returning a partial total. Aggregation is private to the `s3 usage` command;
+each invocation performs a fresh scan with no usage cache. LIST requests use the
+connection's existing shared request semaphores. The S3 connection itself holds
+no usage aggregation logic or usage cache.
 The output includes a scan timestamp. Listing is not an atomic snapshot during
 concurrent activity, and current-object bytes include ciphertext, metadata,
 unpublished/orphan objects and any foreign keys under the prefix. Historical S3
 versions and provider billing overhead are excluded.
 
 Exact logical regular-file size is separately available from offline `gc`, with
-hard-linked inodes counted once. No fixed total capacity, strict remote quota or
-atomic global byte counter is inferred. FUSE statfs still reports unknown/zero
-capacity; the usage command is the supported explicit usage report.
+hard-linked inodes counted once. The `s3 usage` command is the supported explicit
+physical usage report; it does not change the mount's capacity display.
+
+## Virtual display capacity
+
+FUSE `statfs` reports 1 PiB by default, with zero used bytes. Set
+`--capacity-gib 1024` to display 1 TiB instead:
+
+```sh
+cocryptfs mount /mnt/private --bucket my-bucket --cache-dir /private/cache \
+  --capacity-gib 1024
+```
+
+All `statfs` replies use local state only. The displayed used bytes remain zero
+after writes: this capacity exists for application compatibility, not remote
+usage measurement or quota enforcement. Local spool limits and provider limits
+remain independent. Mounts perform no background usage scans or publications,
+and create no usage checkpoint or client records. There is no `--usage-mode`
+option or `usage-checkpoint` command.
 
 Validation includes cross-file spool pressure, dirty-data preservation, reservation
 release, metadata request progress while data is blocked, failed PUT readback with
-a one-slot data budget, bounded tree directory batches and cached usage without
-inode GETs. Mounted checks enumerate 1,199 entries with a 64-inode registry, seek
+a one-slot data budget, bounded tree directory batches and explicit LIST-only
+usage scans. Mounted checks enumerate 1,199 entries with a 64-inode registry, seek
 backwards in a directory, exercise a 1 MiB spool budget and verify subsequent
 commits and clean-cache eviction.
 

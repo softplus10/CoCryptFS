@@ -21,7 +21,7 @@ collection use [gc](docs/garbage-collection.md). See the [policy contract](docs/
 Large directories promote to an [encrypted B+tree](docs/directory-index.md), with
 path-copy updates published by the same directory inode CAS.
 Large file references and last-writer ranges use an [encrypted file index](docs/file-index.md).
-Mounts have [local resource budgets and on-demand S3 usage reporting](docs/resources-and-usage.md).
+Mounts have [local resource budgets, virtual capacity and on-demand S3 usage reporting](docs/resources-and-usage.md).
 Read/private/shared memory mappings and msync are supported on S3 mounts; see
 the [mapping contract](docs/memory-mapping.md) for durability and remote conflicts.
 

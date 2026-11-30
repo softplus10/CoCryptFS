@@ -28,6 +28,7 @@ pub struct S3Filesystem {
     pub(super) cache: PathBuf,
     pub(super) snapshots: Arc<Snapshots>,
     pub(super) writeback: Arc<Writeback>,
+    pub(super) capacity_bytes: u64,
     poller: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
 }
@@ -60,6 +61,7 @@ impl S3Filesystem {
         Self {
             volume,
             runtime,
+            capacity_bytes: 1 << 50, // 1 PiB, display only.
             inodes: Mutex::new(InodeTable::new(root_id, DEFAULT_MAX_NODES)),
             handles: Mutex::new(HandleTable::new(DEFAULT_MAX_NODES)),
             cache,
@@ -97,6 +99,10 @@ impl S3Filesystem {
 
     pub(super) fn node(&self, ino: INodeNo) -> Result<Node, Error> {
         self.inodes.lock().unwrap().get(ino)
+    }
+
+    pub fn set_capacity_bytes(&mut self, bytes: u64) {
+        self.capacity_bytes = bytes;
     }
 
     pub fn set_node_limit(&self, limit: usize) -> Result<(), Error> {

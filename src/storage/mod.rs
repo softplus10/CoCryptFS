@@ -1,7 +1,7 @@
 //! Object storage backends and provider-neutral `ObjectStore` abstraction.
 pub mod s3;
 
-use s3::{Connection, ConnectionError, ObjectPage, PutResult, StoredObject, Usage};
+use s3::{Connection, ConnectionError, ObjectPage, PutResult, StoredObject};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -53,12 +53,6 @@ pub trait ObjectStore: Send + Sync {
         prefix: &'a str,
         continuation: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ObjectPage, ConnectionError>>;
-
-    fn usage<'a>(
-        &'a self,
-        prefix: &'a str,
-        max_objects: usize,
-    ) -> BoxFuture<'a, Result<Usage, ConnectionError>>;
 }
 
 impl ObjectStore for Connection {
@@ -118,14 +112,6 @@ impl ObjectStore for Connection {
         continuation: Option<&'a str>,
     ) -> BoxFuture<'a, Result<ObjectPage, ConnectionError>> {
         Box::pin(Connection::list_page(self, prefix, continuation))
-    }
-
-    fn usage<'a>(
-        &'a self,
-        prefix: &'a str,
-        max_objects: usize,
-    ) -> BoxFuture<'a, Result<Usage, ConnectionError>> {
-        Box::pin(Connection::usage(self, prefix, max_objects))
     }
 }
 

@@ -29,17 +29,10 @@ pub struct Connection {
     bucket: String,
     data_requests: Arc<Semaphore>,
     control_requests: Arc<Semaphore>,
-    usage_cache: Arc<std::sync::Mutex<Option<(String, std::time::Instant, Usage)>>>,
 }
 
 pub type ConnectionError = Box<dyn Error + Send + Sync>;
 
-#[derive(Clone, Debug)]
-pub struct Usage {
-    pub objects: usize,
-    pub bytes: u64,
-    pub scanned_at: u64,
-}
 impl Connection {
     pub fn with_request_limit(mut self, limit: usize) -> Result<Self, ConnectionError> {
         if !(2..=4096).contains(&limit) {
@@ -58,58 +51,6 @@ impl Connection {
         }
         .acquire_owned()
         .await?)
-    }
-    /// Read-only current-object estimate, cached per client/prefix for 60 seconds.
-    pub async fn usage(&self, prefix: &str, max_objects: usize) -> Result<Usage, ConnectionError> {
-        if prefix.is_empty() || !prefix.ends_with('/') || max_objects == 0 {
-            return Err(
-                "usage requires a volume prefix ending in / and a positive object limit".into(),
-            );
-        }
-        if let Some((cached, at, usage)) = &*self.usage_cache.lock().unwrap()
-            && cached == prefix
-            && at.elapsed() < Duration::from_secs(60)
-            && usage.objects <= max_objects
-        {
-            return Ok(usage.clone());
-        }
-        let mut token = None;
-        let mut tokens = std::collections::BTreeSet::new();
-        let mut objects = 0usize;
-        let mut bytes = 0u64;
-        loop {
-            let page = self.list_page(prefix, token.as_deref()).await?;
-            for object in page.objects {
-                objects = objects
-                    .checked_add(1)
-                    .ok_or("usage object count overflow")?;
-                if objects > max_objects {
-                    return Err("usage inventory exceeds object limit".into());
-                }
-                bytes = bytes
-                    .checked_add(object.size)
-                    .ok_or("usage byte count overflow")?;
-            }
-            match page.next {
-                Some(next) => {
-                    if !tokens.insert(next.clone()) {
-                        return Err("usage pagination repeated a token".into());
-                    }
-                    token = Some(next)
-                }
-                None => break,
-            }
-        }
-        let usage = Usage {
-            objects,
-            bytes,
-            scanned_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs(),
-        };
-        *self.usage_cache.lock().unwrap() =
-            Some((prefix.to_owned(), std::time::Instant::now(), usage.clone()));
-        Ok(usage)
     }
     /// Read S3 credentials and construct a pooled S3 client.
     /// This does not create a bucket or access any objects.
@@ -143,7 +84,6 @@ impl Connection {
             bucket: config.bucket,
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
-            usage_cache: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -457,7 +397,6 @@ impl Connection {
             bucket: "test".into(),
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
-            usage_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }

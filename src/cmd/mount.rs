@@ -13,6 +13,9 @@ use crate::handlers;
 #[derive(ClapArgs)]
 pub(super) struct Args {
     mountpoint: PathBuf,
+    /// Display capacity in GiB; never enforces a remote quota (default: 1 PiB).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    capacity_gib: Option<u64>,
     /// Keyslot UUID; required for volumes with multiple slots.
     #[arg(long)]
     slot: Option<uuid::Uuid>,
@@ -42,6 +45,7 @@ pub(super) struct Args {
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     let Args {
         mountpoint,
+        capacity_gib,
         slot,
         volume: args,
         cache_dir,
@@ -59,6 +63,9 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     if args.create_bucket {
         return Err("--create-bucket is only valid with format".into());
     }
+    let capacity_bytes = capacity_gib
+        .map(|gib| gib.checked_mul(1 << 30).ok_or("capacity overflow"))
+        .transpose()?;
     let mountpoint = mountpoint.canonicalize()?;
     if !mountpoint.is_dir() || std::fs::read_dir(&mountpoint)?.next().is_some() {
         return Err("mountpoint must be an existing empty directory".into());
@@ -87,12 +94,15 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                 .checked_mul(1024 * 1024)
                 .ok_or("spool limit overflow")?,
         })?;
-    let filesystem = handlers::S3Filesystem::new(
+    let mut filesystem = handlers::S3Filesystem::new(
         volume,
         runtime,
         cache,
         Duration::from_secs(inode_poll_seconds),
     );
+    if let Some(bytes) = capacity_bytes {
+        filesystem.set_capacity_bytes(bytes);
+    }
     filesystem.set_node_limit(max_cached_inodes)?;
     let mut config = Config::default();
     config.n_threads = Some(threads);
