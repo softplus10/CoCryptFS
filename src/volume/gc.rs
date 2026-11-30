@@ -69,10 +69,7 @@ impl Volume {
         let mut inventory = BTreeMap::new();
         let mut token = None;
         loop {
-            let page = self
-                .store
-                .list_page(&self.prefix, token.as_deref())
-                .await?;
+            let page = self.store.list_page(&self.prefix, token.as_deref()).await?;
             for object in page.objects {
                 if inventory.len() >= max {
                     return Err(Error::Other(

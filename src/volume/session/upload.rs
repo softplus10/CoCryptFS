@@ -70,8 +70,9 @@ impl UploadPipeline {
     /// Uploaded snapshots are immutable: later writes invalidate references,
     /// never mutate the bytes owned by an in-flight task.
     pub fn invalidate_range(&mut self, start: u64, end: u64) {
-        self.staged
-            .retain(|_, s| s.piece.offset >= end || s.piece.offset + u64::from(s.piece.len) <= start);
+        self.staged.retain(|_, s| {
+            s.piece.offset >= end || s.piece.offset + u64::from(s.piece.len) <= start
+        });
     }
 
     pub fn truncate(&mut self, size: u64) {

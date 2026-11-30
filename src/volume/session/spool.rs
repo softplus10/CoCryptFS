@@ -188,7 +188,8 @@ impl SpoolStore {
         working_memory: &mut resources::Memory,
         other_meta_count: usize,
     ) -> Result<()> {
-        let (offset, piece, bytes, _memory) = tasks.join_next().await.ok_or(Error::Invalid)???;
+        let (offset, piece, bytes, _memory) =
+            tasks.join_next().await.ok_or(Error::Invalid)???;
         let len = (self.visible_size - piece.offset).min(u64::from(piece.len)) as usize;
         self.file.write_all_at(&bytes[..len], piece.offset)?;
         let count = self.cached.len() + other_meta_count + 1;

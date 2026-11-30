@@ -73,8 +73,7 @@ impl Entry {
     }
 
     fn has_progress_pending(&self) -> bool {
-        self.run == RunState::Running
-            || (self.failure.is_none() && self.requested > self.finished)
+        self.run == RunState::Running || (self.failure.is_none() && self.requested > self.finished)
     }
 
     fn enqueue_if_idle(&mut self, id: Id, ready: &mut VecDeque<Id>) {
@@ -153,9 +152,7 @@ impl Writeback {
     }
 
     fn prune(state: &mut State) {
-        state
-            .entries
-            .retain(|_, e| e.is_active_or_referenced());
+        state.entries.retain(|_, e| e.is_active_or_referenced());
     }
 
     fn prune_one(state: &mut State, id: Id) {

@@ -5,7 +5,9 @@ pub(super) use super::{
 };
 use cocryptfs::{
     format::{directory::Entry, inode, metadata::Metadata},
-    volume::{Error, Loaded, Volume, resources::Memory, snapshots::Snapshots, writeback::Writeback},
+    volume::{
+        Error, Loaded, Volume, resources::Memory, snapshots::Snapshots, writeback::Writeback,
+    },
 };
 use fuser::*;
 use std::{
@@ -417,14 +419,22 @@ pub(super) fn reply_empty(reply: ReplyEmpty, f: impl FnOnce() -> Result<(), Erro
     }
 }
 
-pub(super) fn reply_entry(reply: ReplyEntry, ttl: Option<&Duration>, f: impl FnOnce() -> Result<FileAttr, Error>) {
+pub(super) fn reply_entry(
+    reply: ReplyEntry,
+    ttl: Option<&Duration>,
+    f: impl FnOnce() -> Result<FileAttr, Error>,
+) {
     match f() {
         Ok(attr) => reply.entry(ttl.unwrap_or_else(|| attr_ttl(&attr)), &attr, Generation(0)),
         Err(e) => reply.error(errno(e)),
     }
 }
 
-pub(super) fn reply_attr(reply: ReplyAttr, ttl: Option<&Duration>, f: impl FnOnce() -> Result<FileAttr, Error>) {
+pub(super) fn reply_attr(
+    reply: ReplyAttr,
+    ttl: Option<&Duration>,
+    f: impl FnOnce() -> Result<FileAttr, Error>,
+) {
     match f() {
         Ok(attr) => reply.attr(ttl.unwrap_or_else(|| attr_ttl(&attr)), &attr),
         Err(e) => reply.error(errno(e)),

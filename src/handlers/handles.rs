@@ -172,10 +172,7 @@ impl HandleTable {
     }
 
     pub fn dir_cursor(&self, fh: FileHandle) -> Result<DirCursor, Error> {
-        self.directories
-            .get(&fh.0)
-            .cloned()
-            .ok_or(Error::Missing)
+        self.directories.get(&fh.0).cloned().ok_or(Error::Missing)
     }
 
     pub fn save_dir_cursor(&mut self, fh: FileHandle, cursor: DirCursor) {

@@ -426,11 +426,7 @@ impl Volume {
             &loaded.suite,
             body,
         )?;
-        match self
-            .store
-            .put(&name, object.encode()?, expected)
-            .await?
-        {
+        match self.store.put(&name, object.encode()?, expected).await? {
             PutResult::Applied(etag) => Ok(etag),
             PutResult::Conflict => Err(Error::Conflict),
         }

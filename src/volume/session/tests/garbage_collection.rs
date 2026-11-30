@@ -203,12 +203,7 @@ async fn offline_gc_rechecks_inventory_and_checks_candidate_etags_before_deletio
         Err(Error::Conflict)
     ));
     assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 0);
-    assert!(
-        v.store
-            .delete_checked(&unused, "\"orphan\"")
-            .await
-            .is_err()
-    );
+    assert!(v.store.delete_checked(&unused, "\"orphan\"").await.is_err());
     assert!(server.state.objects.lock().unwrap().contains_key(&unused));
     v.store
         .delete_checked(&unused, "\"concurrent-change\"")

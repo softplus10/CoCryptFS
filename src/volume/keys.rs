@@ -47,10 +47,7 @@ impl HeaderSession {
         let store = store.into();
         Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
         let name = format!("{prefix}header");
-        let stored = store
-            .get(&name, MAX_SIZE)
-            .await?
-            .ok_or(Error::Missing)?;
+        let stored = store.get(&name, MAX_SIZE).await?.ok_or(Error::Missing)?;
         Ok(Self {
             header: Header::decode(&stored.bytes)?,
             bytes: stored.bytes,

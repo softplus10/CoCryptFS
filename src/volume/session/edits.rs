@@ -46,10 +46,7 @@ impl PendingEdits {
     }
 
     pub fn metadata_count(&self) -> usize {
-        self.dirty_base.len()
-            + self.holes.len()
-            + self.ranges.len()
-            + self.resize_ranges.len()
+        self.dirty_base.len() + self.holes.len() + self.ranges.len() + self.resize_ranges.len()
     }
 
     pub fn extend_base_holes(&mut self, base: &Loaded, limit: u64) {
