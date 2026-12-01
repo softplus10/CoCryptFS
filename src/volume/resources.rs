@@ -121,15 +121,18 @@ impl Spool {
     }
     pub fn charge_many(&mut self, extra: &[(u64, u64)]) -> Result<()> {
         let block = 4096;
-        let mut ranges = self.ranges.clone();
+        let mut rounded = Vec::with_capacity(extra.len());
         for &(start, end) in extra {
             if start >= end {
                 continue;
             }
             let start = start / block * block;
             let end = end.checked_add(block - 1).ok_or(Error::TooLarge)? / block * block;
-            ranges.insert(start, end);
+            rounded.push((start, end));
         }
+        let mut ranges = self.ranges.clone();
+        // Normalize the whole batch once, including fragmented sparse reads.
+        ranges.extend(rounded);
         let bytes = ranges.total_len();
         self.resources.spool(bytes - self.bytes)?;
         self.ranges = ranges;
@@ -152,5 +155,62 @@ impl Spool {
 impl Drop for Spool {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_batch_counts_blocks_once_and_releases_them() {
+        let resources = Arc::new(Resources::default());
+        let mut spool = Spool::new(resources.clone());
+        let ranges: Vec<_> = (0..8192).map(|i| (i * 8192, i * 8192 + 1)).collect();
+        spool.charge_many(&ranges).unwrap();
+        spool.charge_many(&ranges).unwrap();
+        assert_eq!(resources.usage(), (0, 8192 * 4096));
+        spool.truncate(8193);
+        assert_eq!(resources.usage(), (0, 2 * 4096));
+        drop(spool);
+        assert_eq!(resources.usage(), (0, 0));
+    }
+
+    #[test]
+    fn rejected_batch_preserves_previous_reservations() {
+        let resources = Arc::new(Resources::default());
+        resources
+            .configure(Limits {
+                memory_bytes: 4096,
+                spool_bytes: 8192,
+            })
+            .unwrap();
+        let mut spool = Spool::new(resources.clone());
+        spool.charge(0, 1).unwrap();
+        let before = spool.ranges.clone();
+        assert!(matches!(
+            spool.charge_many(&[(8192, 8193), (16384, 16385)]),
+            Err(Error::NoSpace)
+        ));
+        assert_eq!(spool.ranges, before);
+        assert_eq!(resources.usage(), (0, 4096));
+        spool.charge(8192, 8193).unwrap();
+        assert_eq!(resources.usage(), (0, 8192));
+    }
+
+    #[test]
+    fn overflowing_batch_preserves_previous_reservations() {
+        let resources = Arc::new(Resources::default());
+        let mut spool = Spool::new(resources.clone());
+        spool.charge(0, 1).unwrap();
+        let before = spool.ranges.clone();
+        assert!(matches!(
+            spool.charge_many(&[(8192, 8193), (u64::MAX - 1, u64::MAX)]),
+            Err(Error::TooLarge)
+        ));
+        assert_eq!(spool.ranges, before);
+        assert_eq!(resources.usage(), (0, 4096));
+        spool.charge_many(&[(10, 10), (20, 10)]).unwrap();
+        assert_eq!(resources.usage(), (0, 4096));
     }
 }
