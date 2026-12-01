@@ -1,13 +1,12 @@
 //! Local working-state mutation tracking, hole map, and conflict checks.
 use super::super::{Error, Loaded, MetadataUpdate, Result, intervals::IntervalSet};
 use crate::format::{
-    inode::{Hole, InodeContent, Mutation},
+    inode::{InodeContent, Mutation},
     metadata::Metadata,
 };
 use std::collections::BTreeSet;
 
 pub(super) struct PendingEdits {
-    pub dirty_base: BTreeSet<u64>,
     pub changed: bool,
     pub attributes: MetadataUpdate,
     pub attributes_actor: Option<(u32, u32)>,
@@ -21,16 +20,24 @@ pub(super) struct PendingEdits {
     pub failed_barrier: bool,
 }
 
+fn base_holes(base: &Loaded) -> IntervalSet {
+    match &base.body.content {
+        InodeContent::Chunks(c) => {
+            let covered = IntervalSet::from_ranges(
+                c.extents
+                    .iter()
+                    .map(|p| (p.offset, p.offset + u64::from(p.len))),
+            );
+            IntervalSet::from_ranges(covered.gaps_within(c.size))
+        }
+        _ => IntervalSet::new(),
+    }
+}
+
 impl PendingEdits {
     pub fn new(base: &Loaded) -> Self {
-        let holes = match &base.body.content {
-            InodeContent::Chunks(c) => {
-                IntervalSet::from_ranges(c.holes.iter().map(|h| (h.offset, h.offset + h.len)))
-            }
-            _ => IntervalSet::new(),
-        };
+        let holes = base_holes(base);
         Self {
-            dirty_base: BTreeSet::new(),
             changed: false,
             attributes: MetadataUpdate::default(),
             attributes_actor: None,
@@ -46,16 +53,15 @@ impl PendingEdits {
     }
 
     pub fn metadata_count(&self) -> usize {
-        self.dirty_base.len() + self.holes.len() + self.ranges.len() + self.resize_ranges.len()
+        self.holes.len() + self.ranges.len() + self.resize_ranges.len()
     }
 
     pub fn extend_base_holes(&mut self, base: &Loaded, limit: u64) {
-        if let InodeContent::Chunks(c) = &base.body.content {
-            self.holes.extend(c.holes.iter().filter_map(|h| {
-                let end = (h.offset + h.len).min(limit);
-                (h.offset < end).then_some((h.offset, end))
+        self.holes
+            .extend(base_holes(base).iter().filter_map(|&(start, end)| {
+                let end = end.min(limit);
+                (start < end).then_some((start, end))
             }));
-        }
     }
 
     pub fn check_cached_origin_conflict(
@@ -119,19 +125,11 @@ impl PendingEdits {
         Ok(())
     }
 
-    pub fn record_write(
-        &mut self,
-        offset: u64,
-        end: u64,
-        prev_size: u64,
-        base_size: u64,
-        affected_offsets: impl IntoIterator<Item = u64>,
-    ) {
+    pub fn record_write(&mut self, offset: u64, end: u64, prev_size: u64, base_size: u64) {
         if offset > prev_size {
             self.holes.insert(prev_size, offset);
         }
         self.holes.remove(offset, end);
-        self.dirty_base.extend(affected_offsets);
         self.append_generation |= end > base_size;
         self.ranges.insert(offset, end);
         self.attributes.mtime = None;
@@ -166,16 +164,6 @@ impl PendingEdits {
         })
     }
 
-    pub fn holes_as_format(&self) -> Vec<Hole> {
-        self.holes
-            .iter()
-            .map(|&(a, b)| Hole {
-                offset: a,
-                len: b - a,
-            })
-            .collect()
-    }
-
     pub fn prune_local_generations(&mut self, base: &Loaded) {
         if matches!(base.body.content, InodeContent::Indexed(_)) {
             return;
@@ -189,7 +177,6 @@ impl PendingEdits {
     pub fn reset_after_commit(&mut self, base: &Loaded) {
         self.local_generations.insert(base.body.generation);
         self.prune_local_generations(base);
-        self.dirty_base.clear();
         self.changed = false;
         self.ranges.clear();
         self.attributes = MetadataUpdate::default();

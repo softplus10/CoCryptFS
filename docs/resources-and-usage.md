@@ -32,8 +32,10 @@ Spool ranges are charged in 4 KiB units, merging overlaps. Logical sparse size i
 not charged as resident bytes. Reserve space before accepting new data; exhaustion
 returns ENOSPC when no queued work can free space, without discarding previously
 accepted bytes. Truncate and disposal of completed closed sessions release charges;
-close itself retains dirty charges until background publication succeeds. Successful large-file commits punch out clean committed spool
-ranges; clean read caches can also be evicted when another operation needs space.
+close itself retains dirty charges until background publication succeeds. Successful commits retain valid spool bytes for subsequent reads. A clean session
+can punch out its cache when its next read/write needs spool space. There is no
+global cross-session cache eviction; other open clean sessions retain their charges
+until disposal or their own eviction.
 A spool filesystem supporting Linux hole punching is needed for this eviction;
 failed punching keeps the charge, conservatively. Dirty and unpublished data are
 never evicted. Applications writing more than the configured dirty budget must

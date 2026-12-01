@@ -3,7 +3,7 @@
 This document fixes the current write/fsync/append/error/close contract. The selected [concurrency and metadata policies](concurrency-and-metadata.md)
 extend this contract. Namespace transactions remain separate work; orphan/inode
 sweeping is provided by the [offline collector](garbage-collection.md).
-Inode v7 stores ownership, permissions and timestamps.
+Inode v8 stores ownership, permissions and timestamps.
 
 ## write
 
@@ -16,9 +16,11 @@ run in the background while subsequent writes proceed.
 The per-file upload window is bounded by `--parallelism`; a full window applies
 backpressure before taking another chunk snapshot. Snapshot data is owned by the
 upload task, so a later overwrite cannot mutate bytes already being encrypted or
-sent. An overwritten snapshot is removed from the proposed references; its remote
-object can remain unreferenced if it was never committed. Existing-region overwrites remain
-buffered until fsync; this change does not define a new random-write policy.
+sent. An overwrite clips or splits the snapshot references; untouched slices remain
+reusable, including when the upload is still in flight. An object with no remaining
+references can remain orphaned if it was never committed. Existing-region overwrites remain
+buffered until fsync; only changed bytes become new objects, with unaffected
+slices preserved in the next inode.
 
 The spool retains accepted uncommitted bytes locally. Managed
 [resource budgets](resources-and-usage.md) bound resident spool ranges and buffers.
@@ -98,7 +100,7 @@ local changes and latched errors for the next commit barrier.
 ## Append after a partial fsync
 
 Committed chunk references remain immutable regardless of whether the last chunk
-reached the writer's target size. Pure append starts a new chunk run; it does not
+reached the writer's target size. Pure append starts a new chunk; it does not
 fill or rewrite that last committed chunk:
 
 ```
@@ -108,7 +110,9 @@ append 8 MiB -> background PUT -> fsync -> [same 3 MiB] [same 2 MiB] [new 8 MiB]
 ```
 
 Inline files can transition to chunked storage. Explicitly overwriting an old
-region still uses COW. This is per-client sequential append behavior, not a new
+region uploads only the new bytes and splits its immutable references into slices.
+No old data GET is needed for chunked overwrites. Small files stored inline still
+publish their complete inode body. This is per-client sequential append behavior, not a new
 cross-client atomic `O_APPEND` or same-file merge guarantee.
 
 Frequent small fsyncs create many small references. Files promote into an

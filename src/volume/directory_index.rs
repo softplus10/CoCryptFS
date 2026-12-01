@@ -51,6 +51,8 @@ impl Volume {
                 len: page.len,
                 allocation: page.id,
                 index: 0,
+                chunk_offset: 0,
+                chunk_len: page.len,
             },
         )
     }

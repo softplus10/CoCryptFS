@@ -3,6 +3,7 @@ mod directory_and_password;
 mod garbage_collection;
 mod keys;
 mod scaling;
+mod slices;
 mod writeback;
 use super::*;
 use crate::{
@@ -40,6 +41,8 @@ struct State {
     delete_started: AtomicUsize,
     missing_gets: AtomicUsize,
     get_requests: AtomicUsize,
+    chunk_gets: Mutex<HashMap<String, usize>>,
+    chunk_put_bytes: AtomicUsize,
     list_requests: AtomicUsize,
     list_page_size: AtomicUsize,
     change_on_list: Mutex<Option<(usize, String)>>,
@@ -79,6 +82,8 @@ impl Server {
             delete_started: AtomicUsize::new(0),
             missing_gets: AtomicUsize::new(0),
             get_requests: AtomicUsize::new(0),
+            chunk_gets: Mutex::new(HashMap::new()),
+            chunk_put_bytes: AtomicUsize::new(0),
             list_requests: AtomicUsize::new(0),
             list_page_size: AtomicUsize::new(1000),
             change_on_list: Mutex::new(None),
@@ -131,6 +136,9 @@ impl Server {
         self.state.gate.notify_all();
     }
     async fn file(&self) -> (Arc<Volume>, FileSession) {
+        self.file_with_chunk_size(128 * 1024).await
+    }
+    async fn file_with_chunk_size(&self, chunk_size: usize) -> (Arc<Volume>, FileSession) {
         let volume = Arc::new(Volume {
             fs_id: [1; 16],
             root: [2; 16],
@@ -142,7 +150,7 @@ impl Server {
                 key: [3; 32],
             },
             suite: encryption::algorithm(1).unwrap(),
-            chunk_size: 128 * 1024,
+            chunk_size,
             parallelism: 2,
             resources: Arc::new(super::super::resources::Resources::default()),
         });
@@ -254,7 +262,12 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
             None,
         ),
         "GET" => match s.objects.lock().unwrap().get(&key).cloned() {
-            Some((b, e)) => (200, b, Some(e)),
+            Some((b, e)) => {
+                if !is_inode {
+                    *s.chunk_gets.lock().unwrap().entry(key.clone()).or_default() += 1;
+                }
+                (200, b, Some(e))
+            }
             None => {
                 s.missing_gets.fetch_add(1, Ordering::SeqCst);
                 (404, b"<Error><Code>NoSuchKey</Code></Error>".to_vec(), None)
@@ -333,6 +346,9 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     )
                 } else {
                     let etag = format!("\"v{}\"", s.serial.fetch_add(1, Ordering::SeqCst));
+                    if !is_inode {
+                        s.chunk_put_bytes.fetch_add(body.len(), Ordering::SeqCst);
+                    }
                     objects.insert(key, (body, etag.clone()));
                     if !is_inode {
                         s.completed.fetch_add(1, Ordering::SeqCst);
@@ -459,9 +475,11 @@ fn chunk_names(volume: &Volume, body: &InodeBody) -> Vec<String> {
     let InodeContent::Chunks(config) = &body.content else {
         return vec![];
     };
+    let mut seen = BTreeSet::new();
     pieces(body)
         .iter()
         .map(|p| volume.chunk_name(&config.naming, p).unwrap())
+        .filter(|name| seen.insert(name.clone()))
         .collect()
 }
 
@@ -532,7 +550,7 @@ async fn delayed_cached_pages_detect_remote_changes_after_clean_open_refresh() {
 }
 
 #[tokio::test]
-async fn cached_page_origin_is_rechecked_after_a_missing_chunk_refresh() {
+async fn cached_page_origin_checks_latest_inode_when_partial_references_keep_old_chunks_live() {
     let server = Server::new();
     let (volume, mut remote) = server.file().await;
     remote.write(0, &vec![1; 128 * 1024]).await.unwrap();
@@ -620,7 +638,9 @@ async fn lost_inode_put_reply_readback_confirms_commit_before_chunk_retirement()
     file.commit().await.unwrap();
     let retired = chunk_names(&volume, &file.base.body);
     *server.state.lose_put_once.lock().unwrap() = Some((true, true));
-    file.write(0, b"new").await.unwrap();
+    let mut replacement = vec![2; 128 * 1024];
+    replacement[..3].copy_from_slice(b"new");
+    file.write(0, &replacement).await.unwrap();
     file.commit().await.unwrap();
     assert!(!file.is_dirty());
     assert!(
@@ -696,7 +716,7 @@ async fn successful_cas_retires_only_excluded_chunks_and_truncate_retires_the_re
     file.write(0, &vec![1; 3 * 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     let before = chunk_names(&volume, &file.base.body);
-    file.write(128 * 1024, b"replacement").await.unwrap();
+    file.write(128 * 1024, &vec![2; 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     let after = chunk_names(&volume, &file.base.body);
     assert_eq!(before[0], after[0]);
@@ -722,7 +742,9 @@ async fn failed_publication_does_not_delete_and_failed_deletion_does_not_fail_co
     file.commit().await.unwrap();
     let before = chunk_names(&volume, &file.base.body);
     let baseline = file.base.etag.clone();
-    file.write(0, b"new").await.unwrap();
+    let mut replacement = vec![2; 128 * 1024];
+    replacement[..3].copy_from_slice(b"new");
+    file.write(0, &replacement).await.unwrap();
     server.state.deny_inode.store(true, Ordering::SeqCst);
     assert!(file.commit().await.is_err());
     assert_eq!(file.base.etag, baseline);
@@ -768,8 +790,15 @@ async fn missing_old_chunk_refreshes_reader_and_invalidates_all_cached_indices()
     writer.commit().await.unwrap();
     let mut reader = volume.file(writer.base.clone(), &server.cache).unwrap();
     assert_eq!(reader.read(0, 1).await.unwrap(), [1]); // prefetch first four
-    writer.write(0, b"first").await.unwrap();
-    writer.write((len - 4) as u64, b"last").await.unwrap();
+    let mut prefix = vec![1; 128 * 1024];
+    prefix[..5].copy_from_slice(b"first");
+    let mut suffix = vec![1; 128 * 1024];
+    suffix[128 * 1024 - 4..].copy_from_slice(b"last");
+    writer.write(0, &prefix).await.unwrap();
+    writer
+        .write((len - 128 * 1024) as u64, &suffix)
+        .await
+        .unwrap();
     writer.commit().await.unwrap();
     let bytes = reader.read(0, len).await.unwrap();
     assert_eq!(&bytes[..5], b"first");
@@ -805,7 +834,7 @@ async fn missing_old_chunk_refreshes_to_inline_or_sparse_eof_without_old_bytes()
 }
 
 #[tokio::test]
-async fn missing_chunk_refresh_preserves_dirty_bytes_and_explicit_metadata() {
+async fn explicit_refresh_preserves_dirty_bytes_and_explicit_metadata() {
     let server = Server::new();
     let (volume, mut remote) = server.file().await;
     let len = 5 * 128 * 1024;
@@ -824,6 +853,7 @@ async fn missing_chunk_refresh_preserves_dirty_bytes_and_explicit_metadata() {
         .unwrap();
     remote.write((len - 6) as u64, b"remote").await.unwrap();
     remote.commit().await.unwrap();
+    local.refresh(false).await.unwrap();
     assert_eq!(local.read((len - 6) as u64, 6).await.unwrap(), b"remote");
     assert_eq!(local.read(100, 5).await.unwrap(), b"local");
     assert_eq!(local.metadata.mode, 0o600);
@@ -835,7 +865,7 @@ async fn missing_chunk_refresh_preserves_dirty_bytes_and_explicit_metadata() {
 }
 
 #[tokio::test]
-async fn stale_write_refreshes_before_accepting_new_bytes() {
+async fn stale_write_merges_partial_references_at_commit() {
     let server = Server::new();
     let (volume, mut remote) = server.file().await;
     remote.write(0, &vec![0; 128 * 1024]).await.unwrap();
@@ -844,7 +874,6 @@ async fn stale_write_refreshes_before_accepting_new_bytes() {
     remote.write(100, b"remote").await.unwrap();
     remote.commit().await.unwrap();
     stale.write(200, b"local").await.unwrap();
-    assert_eq!(stale.base.etag, remote.base.etag);
     stale.commit().await.unwrap();
     assert_eq!(stale.read(100, 6).await.unwrap(), b"remote");
     assert_eq!(stale.read(200, 5).await.unwrap(), b"local");
@@ -862,6 +891,7 @@ async fn refresh_preserves_local_shrink_extend_holes_and_conflicts_keep_dirty_da
     local.write(0, b"local").await.unwrap();
     remote.write(550_000, b"remote").await.unwrap();
     remote.commit().await.unwrap();
+    local.refresh(false).await.unwrap();
     assert_eq!(local.read(550_000, 6).await.unwrap(), b"remote");
     assert_eq!(local.size, 620_000);
     assert_eq!(local.read(610_000, 10).await.unwrap(), [0; 10]);
@@ -876,7 +906,7 @@ async fn refresh_preserves_local_shrink_extend_holes_and_conflicts_keep_dirty_da
     other.write(0, b"winner").await.unwrap();
     other.write(550_000, b"changed").await.unwrap();
     other.commit().await.unwrap();
-    assert!(matches!(local.read(550_000, 7).await, Err(Error::Conflict)));
+    assert!(matches!(local.refresh(false).await, Err(Error::Conflict)));
     assert!(local.is_dirty());
     assert_eq!(local.read(0, 5).await.unwrap(), b"dirty");
     assert!(matches!(local.commit().await, Err(Error::Conflict)));
@@ -897,6 +927,7 @@ async fn refresh_does_not_hide_a_background_upload_failure() {
     server.state.deny_chunks.store(false, Ordering::SeqCst);
     remote.write((len - 6) as u64, b"remote").await.unwrap();
     remote.commit().await.unwrap();
+    local.refresh(false).await.unwrap();
     assert_eq!(local.read((len - 6) as u64, 6).await.unwrap(), b"remote");
     assert!(local.uploads.has_error());
     assert!(local.commit().await.is_err());
@@ -919,7 +950,7 @@ async fn refresh_does_not_hide_a_background_upload_failure() {
 }
 
 #[tokio::test]
-async fn stale_merge_uses_latest_chunks_and_retires_the_actual_cas_predecessor() {
+async fn stale_merge_preserves_live_slices_and_conflict_never_deletes_predecessor() {
     let server = Server::new();
     let (volume, mut first) = server.file().await;
     first.write(0, &vec![0; 128 * 1024]).await.unwrap();
@@ -931,7 +962,7 @@ async fn stale_merge_uses_latest_chunks_and_retires_the_actual_cas_predecessor()
     first.commit().await.unwrap();
     let predecessor = chunk_names(&volume, &first.base.body);
     assert!(
-        !server
+        server
             .state
             .objects
             .lock()
@@ -941,7 +972,7 @@ async fn stale_merge_uses_latest_chunks_and_retires_the_actual_cas_predecessor()
     first.write(200, b"conflict").await.unwrap();
     second.commit().await.unwrap();
     assert!(
-        !server
+        server
             .state
             .objects
             .lock()
@@ -967,9 +998,11 @@ async fn stale_merge_uses_latest_chunks_and_retires_the_actual_cas_predecessor()
 async fn delayed_cleanup_cannot_delete_chunks_from_a_later_commit() {
     let server = Server::new();
     let (volume, mut first) = server.file().await;
-    first.write(0, &vec![0; 128 * 1024]).await.unwrap();
+    first.write(0, &vec![0; 2 * 128 * 1024]).await.unwrap();
     first.commit().await.unwrap();
-    first.write(100, b"first").await.unwrap();
+    let mut first_bytes = vec![1; 128 * 1024];
+    first_bytes[100..105].copy_from_slice(b"first");
+    first.write(0, &first_bytes).await.unwrap();
     *server.state.block_delete.lock().unwrap() = true;
     let pending = tokio::spawn(async move {
         first.commit().await.unwrap();
@@ -978,7 +1011,9 @@ async fn delayed_cleanup_cannot_delete_chunks_from_a_later_commit() {
     wait_for(|| server.state.delete_started.load(Ordering::SeqCst) == 1).await;
     let loaded = volume.load([4; 16]).await.unwrap();
     let mut second = volume.file(loaded, &server.cache).unwrap();
-    second.write(200, b"second").await.unwrap();
+    let mut second_bytes = vec![2; 128 * 1024];
+    second_bytes[200..206].copy_from_slice(b"second");
+    second.write(128 * 1024, &second_bytes).await.unwrap();
     let later = tokio::spawn(async move {
         second.commit().await.unwrap();
         second
@@ -999,7 +1034,7 @@ async fn delayed_cleanup_cannot_delete_chunks_from_a_later_commit() {
     );
     let mut reader = volume.file(latest, &server.cache).unwrap();
     assert_eq!(reader.read(100, 5).await.unwrap(), b"first");
-    assert_eq!(reader.read(200, 6).await.unwrap(), b"second");
+    assert_eq!(reader.read(128 * 1024 + 200, 6).await.unwrap(), b"second");
 }
 
 #[tokio::test]
@@ -1495,8 +1530,8 @@ async fn sparse_extents_do_not_upload_zero_objects_and_survive_split_shrink_exte
     let InodeContent::Chunks(c) = &f.base.body.content else {
         panic!()
     };
-    assert!(c.runs.is_empty());
-    assert_eq!(c.holes.len(), 1);
+    assert!(c.extents.is_empty());
+    assert_eq!(c.size, f.size);
     let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(f.read((1 << 34) - 16, 16).await.unwrap(), vec![0; 16]);
     f.write(1 << 33, b"middle").await.unwrap();

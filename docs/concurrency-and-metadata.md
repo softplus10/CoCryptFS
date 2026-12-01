@@ -33,9 +33,9 @@ append, allow only the first successful CAS. A prefix writer can preserve a
 remote shrink if its own range remains valid. Shrink then extension reads as zero
 and never revives the discarded bytes.
 
-Sparse ranges use inode-local `Hole { offset:u64, len:u64 }` records with no S3
-data objects. All-hole files have an empty chunk-run list. Holes interleave with
-actual chunk boundaries; writes split holes and upload only actual data ranges.
+Sparse ranges are implicit gaps between ordered slice extents and create no S3
+data objects. All-hole files have an empty extent list. Writes fill only their
+actual byte ranges; untouched source slices retain their immutable object identities.
 `st_blocks` reports committed data bytes rather than logical hole size. Logical
 length is bounded by i64::MAX; indexed files can hold up to 1,000,000 actual extents; gaps represent holes.
 
@@ -93,7 +93,7 @@ already opened file.
 
 ## Persisted metadata and permissions
 
-Inode format **v7** retains encrypted `Metadata` in the inode body:
+Inode format **v8** retains encrypted `Metadata` in the inode body:
 
 ```
 Metadata {
@@ -144,7 +144,7 @@ specified in [directory leases](directory-leases.md).
 ## Compatibility and validation
 
 Header v4, directory payload v1 and data chunks v2 are unchanged. Inode envelopes
-and bodies are v7 so older clients cannot silently ignore file-index state.
+and bodies are v8 so older clients cannot silently ignore file-index state.
 The prototype rejects earlier inode versions; no automatic migration is provided.
 Recreate disposable older test volumes. Opening validates the root inode before
 mounting so unsupported versions fail early.

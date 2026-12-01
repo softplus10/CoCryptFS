@@ -166,7 +166,7 @@ impl Volume {
                         for piece in pieces(&loaded.body) {
                             let name = self.chunk_name(&chunks.naming, &piece)?;
                             mark(&mut live, &inventory, name.clone())?;
-                            let expected = u64::from(piece.len)
+                            let expected = u64::from(piece.chunk_len)
                                 + encryption::nonce_size(&loaded.suite)? as u64
                                 + encryption::TAG_SIZE as u64;
                             if inventory[&name].size != expected {

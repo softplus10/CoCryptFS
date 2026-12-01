@@ -16,6 +16,8 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
         value: Value::Extent {
             allocation: [2; 16],
             index: 0,
+            chunk_offset: 0,
+            chunk_len: 10,
         },
     }]);
     let bytes = page.encode().unwrap();
@@ -85,4 +87,34 @@ fn file_index_summaries_reject_impossible_layouts_and_old_inode_v6() {
         .map(|s| u8::from_str_radix(s, 16).unwrap())
         .collect();
     assert!(cocryptfs::format::inode::InodeBody::decode(&old).is_err());
+}
+
+#[test]
+fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
+    let slice = |chunk_offset, chunk_len| {
+        Page::Leaf(vec![Record {
+            start: 100,
+            end: 105,
+            value: Value::Extent {
+                allocation: [7; 16],
+                index: 3,
+                chunk_offset,
+                chunk_len,
+            },
+        }])
+    };
+    let page = slice(8, 20);
+    let bytes = page.encode().unwrap();
+    assert_eq!(Page::decode(&bytes).unwrap(), page);
+    assert!(slice(16, 20).encode().is_err());
+    assert!(slice(u32::MAX, 20).encode().is_err());
+    assert!(slice(0, 0).encode().is_err());
+    let mut old = bytes;
+    old[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        Page::decode(&old),
+        Err(cocryptfs::format::header::FormatError::UnsupportedVersion(
+            1
+        ))
+    ));
 }

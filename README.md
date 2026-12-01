@@ -136,8 +136,8 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 - [Header v4](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
-- [Inode v7/chunk v2](docs/object-format.md): wrapped per-inode key, common inode/chunk
-  encryption profile, inline data or variable-size chunk runs. Chunk bytes contain
+- [Inode v8/chunk v2](docs/object-format.md): wrapped per-inode key, common inode/chunk
+  encryption profile, inline data or partial-object slice extents. Chunk bytes contain
   only nonce and ciphertext/tag; names derive from allocation ID and chunk index.
 - [Crypto profiles and key hierarchy](docs/crypto.md): XChaCha20-Poly1305,
   AES-256-GCM-SIV, Argon2id, HKDF-SHA256, HMAC-SHA256; explicit stable algorithm IDs.
@@ -150,10 +150,10 @@ rejected. Basic POSIX attributes and keyslot management are included; master-key
 rotation and revocation remain future work. The cryptographic integration has
 not received a security audit.
 
-Future changes must preserve read/write compatibility with current CoCryptFS v7 volumes.
-Routine upgrades must keep them usable by existing clients; incompatible format
-changes require explicit opt-in migration. See the [format compatibility
-policy](docs/file-index.md).
+This project is in development; backward format compatibility is not required.
+Inode v8 replaces whole-chunk runs with slice extents and rejects v7 volumes.
+Recreate disposable test volumes or export with the old client before upgrading.
+See the [object format](docs/object-format.md) and [file index](docs/file-index.md).
 
 ## Key management
 

@@ -243,7 +243,7 @@ async fn partial_fsync_append_keeps_previously_committed_chunk_references() {
     let inode::InodeContent::Chunks(before) = volume.load(id).await.unwrap().body.content else {
         panic!()
     };
-    assert_eq!(before.runs[0].plaintext_lengths, vec![3 * 1024 * 1024]);
+    assert_eq!(before.extents[0].len, 3 * 1024 * 1024);
     let second = vec![2; 2 * 1024 * 1024];
     file.write(first.len() as u64, &second).await.unwrap();
     assert_eq!(
@@ -254,8 +254,8 @@ async fn partial_fsync_append_keeps_previously_committed_chunk_references() {
     let inode::InodeContent::Chunks(after) = volume.load(id).await.unwrap().body.content else {
         panic!()
     };
-    assert_eq!(&after.runs[..before.runs.len()], &before.runs);
-    assert_eq!(after.runs[1].plaintext_lengths, vec![2 * 1024 * 1024]);
+    assert_eq!(&after.extents[..before.extents.len()], &before.extents);
+    assert_eq!(after.extents[1].len, 2 * 1024 * 1024);
     let mut reader = volume.file(volume.load(id).await.unwrap(), &cache).unwrap();
     assert_eq!(
         reader.read(0, first.len() + second.len()).await.unwrap(),
@@ -266,7 +266,7 @@ async fn partial_fsync_append_keeps_previously_committed_chunk_references() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
-async fn three_clients_merge_disjoint_bytes_and_refresh_retired_reader_snapshot() {
+async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
     let c = connection();
     let prefix = prefix();
     let password = b"merge test";
@@ -300,6 +300,10 @@ async fn three_clients_merge_disjoint_bytes_and_refresh_retired_reader_snapshot(
     b.commit().await.unwrap();
     pins.poll_once().await;
     assert!(pins.latest(id).unwrap().body.generation > snapshot.body.generation);
+    // Partial references keep the original object live, so a pinned snapshot
+    // remains readable until explicitly validating its inode generation.
+    assert_eq!(reader.read(100, 5).await.unwrap(), vec![0; 5]);
+    reader.validate_open().await.unwrap();
     assert_eq!(reader.read(100, 5).await.unwrap(), b"first");
     assert_eq!(reader.read(200, 6).await.unwrap(), b"second");
     let mut fresh = third.file(third.load(id).await.unwrap(), &cache).unwrap();

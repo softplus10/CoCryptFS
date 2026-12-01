@@ -69,6 +69,8 @@ async fn indexed_directory_uses_bounded_lookup_and_cow_path_splits() {
                 len: root.child.page.len,
                 allocation: root.child.page.id,
                 index: 0,
+                chunk_offset: 0,
+                chunk_len: root.child.page.len,
             },
         )
         .unwrap();

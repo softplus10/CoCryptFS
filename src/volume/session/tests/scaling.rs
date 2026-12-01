@@ -108,12 +108,10 @@ async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
     body.generation = 6000;
     body.content = InodeContent::Chunks(ChunkedContent {
         naming: naming.clone(),
-        runs: vec![ChunkRun {
-            allocation_id: allocation,
-            first_chunk: 0,
-            plaintext_lengths: vec![128; 5000],
-        }],
-        holes: vec![],
+        size: 128 * 5000,
+        extents: (0..5000)
+            .map(|i| Piece::whole(i * 128, 128, allocation, i))
+            .collect(),
     });
     body.mutations = (1..=5000)
         .map(|generation| Mutation {
@@ -130,6 +128,8 @@ async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
             len: 128,
             allocation,
             index,
+            chunk_offset: 0,
+            chunk_len: 128,
         };
         let name = v.chunk_name(&naming, &piece).unwrap();
         let bytes = objects::seal_chunk(
@@ -254,7 +254,7 @@ async fn mount_budgets_preserve_dirty_data_release_spool_and_fail_before_publica
         .unwrap();
     a.write(0, &vec![5; 200_000]).await.unwrap();
     a.commit().await.unwrap();
-    assert_eq!(v.resources.usage().1, 0);
+    assert_eq!(v.resources.usage().1, 200_704);
     assert_eq!(a.read(0, 6).await.unwrap(), vec![5; 6]);
     drop(a);
     assert_eq!(v.resources.usage().1, 0);

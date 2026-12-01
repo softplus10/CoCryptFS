@@ -1,6 +1,6 @@
-# Inode v7 and data-chunk v2 formats
+# Inode v8 and data-chunk v2 formats
 
-Experimental; inode v1–v6 are rejected. Inode v7 adds encrypted file extent/version trees while retaining sparse holes,
+Experimental; inode v1–v7 are rejected. Inode v8 replaces whole-chunk runs with partial-object slice extents, retaining encrypted file extent/version trees, sparse holes,
 link counts, symbolic links, directory leases and numeric POSIX metadata. Header remains v4.
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The experimental
 [S3/FUSE layer](s3-fuse.md) implements inline directory entries and conditional
@@ -9,7 +9,7 @@ object publication and basic POSIX metadata. Multi-object transactions remain de
 ## Inode envelope
 
 `COCFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 7, followed by canonical Postcard:
+version 8, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -24,7 +24,7 @@ Distinct body and chunk keys are derived from that inode key using HKDF. Wrappin
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `COCFSINB` frame, version 7:
+Decrypted body has its own `COCFSINB` frame, version 8:
 
 ```
 InodeBody {
@@ -41,31 +41,84 @@ Mutation { generation:u64, size_changed:bool, attribute_fields:u8, ranges:Vec<(u
 InodeContent = Inline(Vec<u8>) | Chunks(ChunkedContent) | Indexed(FileRoot)
 ChunkedContent {
   naming: NamingConfig,             // per-file secret, not the global naming key
-  runs: Vec<ChunkRun>,
-  holes:Vec<Hole>,
+  size:u64,
+  extents:Vec<ChunkSlice>,
 }
-Hole { offset:u64, len:u64 }
-ChunkRun {
-  allocation_id:[u8;16],            // fresh per newly allocated chunk run
-  first_chunk:u64,
-  plaintext_lengths:Vec<u32>,
+ChunkSlice {
+  offset:u64, len:u32,               // logical file range
+  allocation:[u8;16], index:u64,     // physical object identity
+  chunk_offset:u32, chunk_len:u32,   // source offset and complete plaintext length
 }
 ```
 
-Postcard enum tags are fixed: Inline=0, Chunks=1, Indexed=2. Kind: file=1, directory=2, symlink=3;
-directory payload encoding is specified in the [S3/FUSE guide](s3-fuse.md). Runs concatenate in vector order, skipping ordered hole ranges at chunk boundaries.
-A run's count is its length-vector size. Prefix sums map variable-size chunks to
-file offsets. File size is computed, not duplicated. Empty files use Inline([]); all-hole files can have no runs.
-COW updates split/reuse old runs and allocate new IDs for new runs. Naming inputs
-are allocation ID plus chunk number, not file offset or inode generation.
+Postcard enum tags: Inline=0, Chunks=1, Indexed=2. Kind: file=1, directory=2,
+symlink=3. Chunks and Indexed are regular-file-only. Directory payload encoding
+is specified in the [S3/FUSE guide](s3-fuse.md).
 
-Flat representation limits: inode frame <=1 MiB; inline <=64 KiB; at most 4096 total chunk references
-and 4096 runs; each run nonempty, chunk lengths 1 byte through 64 MiB (an implementation safety limit).
-At most 4096 hole descriptors are stored; holes have positive lengths and cannot overlap chunks. Logical size must fit i64. No per-file maximum or end index is stored. The last index is first_chunk plus
-the length-vector size minus one; chunk sizing is a writer policy.
-Index addition and size sums are checked. The current flat list therefore has a
-scalability ceiling; publication promotes files to the [file index](file-index.md) before reaching it. Object extensions have at most
-4096 bytes each and otherwise follow the header extension rules.
+Extents are ordered and nonoverlapping, within the authenticated file size.
+Gaps read as sparse zeroes and require no objects or hole descriptors. Empty files
+use Inline([]); a large all-hole file has an empty extent list. Each slice must
+fit its source object (`chunk_offset + len <= chunk_len`); references to the same
+physical object must agree on `chunk_len`. Naming inputs are allocation ID and
+chunk index, independent of logical position and inode generation.
+
+Flat representation limits: inode frame <=1 MiB, inline <=64 KiB, at most 4,096
+extents, logical size <=i64::MAX. A physical chunk has 1 byte through 64 MiB
+plaintext (format safety bound); the current writer uses an 8 MiB target by
+default and never pads smaller writes. Publication promotes files to the
+[file index](file-index.md) before the flat limits are reached. Object extensions
+have at most 4,096 bytes each and otherwise follow the header extension rules.
+
+For an 8 MiB object A with a 4 KiB overwrite at 1 MiB, the next inode contains:
+
+```text
+file [0, 1 MiB)              -> A [0, 1 MiB)
+file [1 MiB, 1 MiB + 4 KiB)  -> B [0, 4 KiB)       # new object
+file [1 MiB + 4 KiB, 8 MiB)  -> A [1 MiB + 4 KiB, 8 MiB)
+```
+
+Only B uploads; writing this patch requires no GET of A. New data uploads before
+the inode's If-Match CAS. A remains live until its final reference disappears.
+Adjacent slices of the same physical object with contiguous source offsets are
+merged. Automatic data compaction is not performed on fsync. Slice fragmentation
+and small-object request counts remain separate tradeoffs.
+
+AEAD authenticates complete objects: a cold read still downloads/decrypts all of
+A before selecting bytes. A read request groups slices by physical object and
+fetches each once. Flat reads cache all mapped slices of a fetched object; indexed
+reads group the references found in visited leaves. Separate cold index paths can
+therefore fetch a shared object again. This is not authenticated S3 Range reading.
+
+## Complete object hierarchy
+
+```text
+Volume header (v4)
+├── filesystem_id, keyslots -> master key
+└── encrypted config -> root_inode, global naming config
+    └── inode object (v8; ETag CAS)
+        ├── wrapped_inode_key
+        ├── protected (encrypted InodeBody)
+        │   ├── id, kind, generation
+        │   ├── metadata: uid, gid, mode, atime, mtime, ctime, created
+        │   ├── lease?, deleted, nlink
+        │   ├── mutations: generation, size_changed, attribute_fields, ranges
+        │   ├── content
+        │   │   ├── Inline: bytes (small file / directory payload / symlink)
+        │   │   ├── Chunks: naming, size, ordered ChunkSlice[]
+        │   │   └── Indexed: FileRoot
+        │   │       ├── size, allocated, naming, inline
+        │   │       ├── extents root -> COW branch/leaf pages -> slice records
+        │   │       └── versions root + flags -> mutation generations
+        │   └── extensions
+        └── extensions
+
+Data object: nonce | ciphertext | tag
+Directory payload: name -> child inode id/kind (inline or directory index)
+```
+
+The volume header and directory payload schemas are unchanged. Inode v7 and
+file-index page v1 are rejected; development volumes must be recreated or exported
+using their old client. There is no compatibility reader or automatic migration.
 
 ## Compact data chunks
 

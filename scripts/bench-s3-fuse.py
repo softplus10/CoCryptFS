@@ -226,7 +226,10 @@ try:
     os.fsync(refresh_writer)
     refresh_reader=os.open(mounts[1]/'refresh-reader',os.O_RDONLY)
     assert os.pread(refresh_reader,5,0)==bytes(5)
-    os.pwrite(refresh_writer,b'first',0);os.pwrite(refresh_writer,b'last',refresh_len-4)
+    # Partial overwrites now preserve old object slices. Replace both complete
+    # objects to exercise the missing-object refresh path deliberately.
+    os.pwrite(refresh_writer,b'first'+bytes(a.chunk_size-5),0)
+    os.pwrite(refresh_writer,bytes(a.chunk_size-4)+b'last',refresh_len-a.chunk_size)
     os.fsync(refresh_writer)
     assert os.pread(refresh_reader,4,refresh_len-4)==b'last'
     assert os.pread(refresh_reader,5,0)==b'first'

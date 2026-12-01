@@ -1,19 +1,10 @@
 # File extent and last-writer indexes
 
-Inode v7 adds `Indexed(FileRoot)` (enum tag 2). Existing inline and flat chunk
-representations retain tags 0 and 1. Header v4, directory payloads and chunk v2
-remain unchanged. Clients reject inode v1–v6; no automatic migration is provided.
-Existing experimental volumes need an explicit migration/export using their old
-client, or recreation. Never mix old and new clients on an active volume.
-
-From the current CoCryptFS inode v7 baseline onward, preserve backward compatibility:
-new clients must continue reading and writing existing volumes. Routine client
-upgrades must not silently rewrite a volume into a representation its existing
-clients cannot read. Preserve wire tags, cryptographic algorithm IDs, key
-derivation labels and authenticated framing. Any future incompatible extension
-requires an explicit, separately documented opt-in upgrade with client capability
-checks and a migration path; rejecting the previous version is not a routine
-upgrade strategy.
+Inode v8 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
+slice extents (tag 1). Header v4, directory payloads and chunk v2 are unchanged.
+Inode v1–v7 and file-index page v1 are rejected. This is a development format;
+backward compatibility is not required. Existing test volumes must be recreated
+or exported with their old client before upgrading.
 
 Small files retain the flat representation. Publication promotes a file when it
 exceeds 1,024 chunk references, 512 mutation groups, 2,048 last-writer intervals,
@@ -30,22 +21,23 @@ Root { child:Child, height:u8 }
 Child { first:u64, end:u64, count:u64, id:[u8;16], len:u32 }
 Page = Leaf(Vec<Record>) | Branch(Vec<Child>)
 Record { start:u64, end:u64, value:Value }
-Value = Extent { allocation:[u8;16], index:u64 } | Version(u64)
+Value = Extent { allocation:[u8;16], index:u64, chunk_offset:u32, chunk_len:u32 } | Version(u64)
 ```
 
 Each tree has at most 1,000,000 records, fanout 128, height at most six, and
 64 KiB plaintext pages. These are format/resource bounds, not verified workload
 scale. `start..end` ranges and child spans are ordered and nonoverlapping;
 child counts and bounds must match the authenticated page. Pages use an
-`COCFSFPG` v1 frame. Leaf and branch tags are 0/1; extent and version tags are 0/1.
+`COCFSFPG` v2 frame. Leaf and branch tags are 0/1; extent and version tags are 0/1.
 Pages are encrypted with the inode's chunk key/profile and compact chunk v2
 framing. Names use a key derived from the inode key with HKDF label
 `CoCryptFS/v1/file-index-name`, the HMAC-SHA256 chunk naming domain, a fresh allocation
 ID and chunk index zero. File roots never disclose the volume naming key. No unencrypted extent manifest is added.
 
 Extent keys are absolute logical file offsets. Gaps represent sparse zeroes and
-consume no data object. Extents refer to whole immutable chunks; this change does
-not introduce slice references or change overwrite/append chunk policy. File size
+consume no data object. Extents refer to slices of immutable chunks. `chunk_offset` selects source bytes;
+`chunk_len` authenticates the complete source object. Overwrites split existing
+references around new patch objects, preserving untouched bytes without data GETs. File size
 and committed allocated bytes are authenticated in the root descriptor, so stat
 need not read the tree. For indexed inline data, extents are absent and allocated
 size equals inline length. Large all-hole files have no extent root.

@@ -1,4 +1,4 @@
-//! Inode v7 file indexes: immutable offset-ordered extents and last-writer ranges.
+//! Inode v8 file indexes: immutable offset-ordered extents and last-writer ranges.
 use super::{
     codec,
     header::{FormatError, NamingConfig},
@@ -24,7 +24,12 @@ pub struct Root {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Value {
-    Extent { allocation: [u8; 16], index: u64 },
+    Extent {
+        allocation: [u8; 16],
+        index: u64,
+        chunk_offset: u32,
+        chunk_len: u32,
+    },
     Version(u64),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +37,47 @@ pub struct Record {
     pub start: u64,
     pub end: u64,
     pub value: Value,
+}
+impl Record {
+    pub(crate) fn piece(&self) -> Result<super::inode::ChunkSlice> {
+        let len = u32::try_from(
+            self.end
+                .checked_sub(self.start)
+                .ok_or(FormatError::Invalid("extent range"))?,
+        )
+        .map_err(|_| FormatError::TooLarge)?;
+        let piece = match self.value {
+            Value::Extent {
+                allocation,
+                index,
+                chunk_offset,
+                chunk_len,
+            } => super::inode::ChunkSlice {
+                offset: self.start,
+                len,
+                allocation,
+                index,
+                chunk_offset,
+                chunk_len,
+            },
+            Value::Version(_) => return Err(FormatError::Invalid("extent record type")),
+        };
+        piece.validate()?;
+        Ok(piece)
+    }
+    pub(crate) fn extent(piece: &super::inode::ChunkSlice) -> Self {
+        let value = Value::Extent {
+            allocation: piece.allocation,
+            index: piece.index,
+            chunk_offset: piece.chunk_offset,
+            chunk_len: piece.chunk_len,
+        };
+        Self {
+            start: piece.offset,
+            end: piece.offset + u64::from(piece.len),
+            value,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
@@ -134,10 +180,8 @@ impl Page {
                         return Err(FormatError::Invalid("file index range order"));
                     }
                     match r.value {
-                        Value::Extent { .. }
-                            if r.end - r.start > super::data_chunk::MAX_CHUNK_PLAINTEXT as u64 =>
-                        {
-                            return Err(FormatError::Invalid("file extent length"));
+                        Value::Extent { .. } => {
+                            r.piece()?;
                         }
                         Value::Version(0) => {
                             return Err(FormatError::Invalid("file range generation"));
@@ -170,10 +214,10 @@ impl Page {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        codec::frame(b"COCFSFPG", 1, MAX_INLINE_SIZE, self)
+        codec::frame(b"COCFSFPG", 2, MAX_INLINE_SIZE, self)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let p: Self = codec::unframe(b"COCFSFPG", 1, MAX_INLINE_SIZE, bytes)?;
+        let p: Self = codec::unframe(b"COCFSFPG", 2, MAX_INLINE_SIZE, bytes)?;
         p.validate()?;
         Ok(p)
     }

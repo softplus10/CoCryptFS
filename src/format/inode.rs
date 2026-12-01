@@ -1,4 +1,4 @@
-//! Inode envelope and minimal inline/chunk-run body. No filesystem operations.
+//! Inode envelope and minimal inline/extent body. No filesystem operations.
 
 use super::{
     codec,
@@ -12,7 +12,7 @@ use super::data_chunk::MAX_CHUNK_PLAINTEXT;
 use codec::{bounded_bytes, serialize_bytes};
 use std::fmt;
 
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
@@ -81,14 +81,7 @@ pub struct Mutation {
     #[serde(deserialize_with = "bounded::<_, _, 65536>")]
     pub ranges: Vec<(u64, u64)>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hole {
-    pub offset: u64,
-    pub len: u64,
-}
-
-/// Persisted enum tags are fixed by schema v7: Inline=0, Chunks=1, Indexed=2.
-/// Reordering/inserting variants is a format change, not an implementation detail.
+/// Inline data, flat slice extents, or indexed slice extents.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InodeContent {
     Inline(
@@ -108,89 +101,99 @@ impl fmt::Debug for InodeContent {
             Self::Indexed(root) => f.debug_tuple("Indexed").field(root).finish(),
             Self::Chunks(chunks) => f
                 .debug_struct("Chunks")
-                .field("run_count", &chunks.runs.len())
+                .field("extent_count", &chunks.extents.len())
                 .finish(),
         }
     }
 }
 
-/// Per-file settings are encrypted inside the inode. Encryption settings are
-/// shared with the inode envelope and are deliberately not repeated here.
+/// A logical file range backed by a slice of one complete authenticated object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkSlice {
+    pub offset: u64,
+    pub len: u32,
+    pub allocation: [u8; 16],
+    pub index: u64,
+    pub chunk_offset: u32,
+    pub chunk_len: u32,
+}
+
+impl ChunkSlice {
+    pub fn whole(offset: u64, len: u32, allocation: [u8; 16], index: u64) -> Self {
+        Self {
+            offset,
+            len,
+            allocation,
+            index,
+            chunk_offset: 0,
+            chunk_len: len,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.len == 0
+            || self.chunk_len == 0
+            || self.chunk_len as usize > MAX_CHUNK_PLAINTEXT
+            || self
+                .chunk_offset
+                .checked_add(self.len)
+                .is_none_or(|end| end > self.chunk_len)
+            || self
+                .offset
+                .checked_add(u64::from(self.len))
+                .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(FormatError::Invalid("chunk slice bounds"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clip(&self, start: u64, end: u64) -> Option<Self> {
+        let start = start.max(self.offset);
+        let end = end.min(self.offset + u64::from(self.len));
+        (start < end).then(|| Self {
+            offset: start,
+            len: (end - start) as u32,
+            chunk_offset: self.chunk_offset + (start - self.offset) as u32,
+            ..self.clone()
+        })
+    }
+}
+
+/// Sparse gaps are implicit between ordered, non-overlapping extents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkedContent {
     pub naming: NamingConfig,
+    pub size: u64,
     #[serde(deserialize_with = "bounded::<_, _, MAX_CHUNK_REFERENCES>")]
-    pub runs: Vec<ChunkRun>,
-    #[serde(deserialize_with = "bounded::<_, _, MAX_CHUNK_REFERENCES>")]
-    pub holes: Vec<Hole>,
+    pub extents: Vec<ChunkSlice>,
 }
 
-/// Fresh allocation ID per newly written run. COW edits split/reuse old runs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChunkRun {
-    pub allocation_id: [u8; 16],
-    pub first_chunk: u64,
-    #[serde(deserialize_with = "bounded::<_, _, MAX_CHUNK_REFERENCES>")]
-    pub plaintext_lengths: Vec<u32>,
-}
 impl ChunkedContent {
-    pub fn size(&self) -> Result<u64> {
+    pub fn validate(&self) -> Result<()> {
         self.naming.algorithm.validate()?;
-        if self.runs.is_empty() && self.holes.is_empty() {
-            return Err(FormatError::Invalid("chunk configuration"));
-        }
-        let mut count = 0usize;
-        let mut size = 0u64;
-        for run in &self.runs {
-            if run.plaintext_lengths.is_empty() {
-                return Err(FormatError::Invalid("empty chunk run"));
-            }
-            run.first_chunk
-                .checked_add(run.plaintext_lengths.len() as u64 - 1)
-                .ok_or(FormatError::Invalid("chunk index overflow"))?;
-            count = count
-                .checked_add(run.plaintext_lengths.len())
-                .ok_or(FormatError::TooLarge)?;
-            if count > super::file_index::MAX_ENTRIES as usize {
-                return Err(FormatError::TooLarge);
-            }
-            for &len in &run.plaintext_lengths {
-                if len == 0 || len as usize > MAX_CHUNK_PLAINTEXT {
-                    return Err(FormatError::Invalid("chunk plaintext length"));
-                }
-                size = size
-                    .checked_add(u64::from(len))
-                    .ok_or(FormatError::TooLarge)?;
-            }
-        }
-        let mut cursor = 0u64;
-        let mut hole_index = 0;
-        for len in self.runs.iter().flat_map(|r| &r.plaintext_lengths) {
-            while let Some(h) = self.holes.get(hole_index) {
-                if h.len == 0 || h.offset < cursor {
-                    return Err(FormatError::Invalid("hole layout"));
-                }
-                if h.offset != cursor {
-                    break;
-                }
-                cursor = cursor.checked_add(h.len).ok_or(FormatError::TooLarge)?;
-                hole_index += 1;
-            }
-            cursor = cursor
-                .checked_add(u64::from(*len))
-                .ok_or(FormatError::TooLarge)?;
-        }
-        while let Some(h) = self.holes.get(hole_index) {
-            if h.len == 0 || h.offset != cursor {
-                return Err(FormatError::Invalid("hole layout"));
-            }
-            cursor = cursor.checked_add(h.len).ok_or(FormatError::TooLarge)?;
-            hole_index += 1;
-        }
-        if cursor > i64::MAX as u64 {
+        if self.size > i64::MAX as u64
+            || self.extents.len() > super::file_index::MAX_ENTRIES as usize
+        {
             return Err(FormatError::TooLarge);
         }
-        Ok(cursor)
+        let mut cursor = 0;
+        let mut objects = std::collections::BTreeMap::new();
+        for extent in &self.extents {
+            extent.validate()?;
+            let end = extent.offset + u64::from(extent.len);
+            if extent.offset < cursor || end > self.size {
+                return Err(FormatError::Invalid("slice extent order"));
+            }
+            if objects
+                .insert((extent.allocation, extent.index), extent.chunk_len)
+                .is_some_and(|previous| previous != extent.chunk_len)
+            {
+                return Err(FormatError::Invalid("inconsistent chunk length"));
+            }
+            cursor = end;
+        }
+        Ok(())
     }
 }
 impl InodeContent {
@@ -202,7 +205,10 @@ impl InodeContent {
                 }
                 Ok(bytes.len() as u64)
             }
-            Self::Chunks(chunks) => chunks.size(),
+            Self::Chunks(chunks) => {
+                chunks.validate()?;
+                Ok(chunks.size)
+            }
             Self::Indexed(root) => {
                 root.validate(u64::MAX)?;
                 Ok(root.size)
@@ -313,16 +319,13 @@ impl InodeBody {
         if ranges.windows(2).any(|p| p[0].1 > p[1].0) {
             return Err(FormatError::Invalid("overlapping mutation ranges"));
         }
-        if let InodeContent::Chunks(c) = &self.content
-            && (c.runs.len() > MAX_CHUNK_REFERENCES
-                || c.holes.len() > MAX_CHUNK_REFERENCES
-                || c.runs
-                    .iter()
-                    .map(|r| r.plaintext_lengths.len())
-                    .sum::<usize>()
-                    > MAX_CHUNK_REFERENCES)
-        {
-            return Err(FormatError::TooLarge);
+        if let InodeContent::Chunks(c) = &self.content {
+            if self.kind != FILE {
+                return Err(FormatError::Invalid("chunked inode kind"));
+            }
+            if c.extents.len() > MAX_CHUNK_REFERENCES {
+                return Err(FormatError::TooLarge);
+            }
         }
         if let InodeContent::Indexed(root) = &self.content {
             if self.kind != FILE || !self.mutations.is_empty() {

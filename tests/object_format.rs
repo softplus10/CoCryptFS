@@ -33,12 +33,11 @@ fn body() -> InodeBody {
 fn chunks() -> ChunkedContent {
     ChunkedContent {
         naming: naming(),
-        holes: vec![],
-        runs: vec![ChunkRun {
-            allocation_id: [3; 16],
-            first_chunk: 0,
-            plaintext_lengths: vec![5, 6],
-        }],
+        size: 11,
+        extents: vec![
+            ChunkSlice::whole(0, 5, [3; 16], 0),
+            ChunkSlice::whole(5, 6, [3; 16], 1),
+        ],
     }
 }
 fn object() -> InodeObject {
@@ -66,7 +65,7 @@ fn unchecked<T: serde::Serialize>(magic: &[u8; 8], value: &T) -> Vec<u8> {
     bytes
 }
 #[test]
-fn inline_and_chunk_runs_roundtrip_and_cow_keeps_old_body() {
+fn inline_and_chunk_extents_roundtrip_and_cow_keeps_old_body() {
     let old = body();
     let bytes = old.encode().unwrap();
     let mut next = old.clone();
@@ -78,12 +77,8 @@ fn inline_and_chunk_runs_roundtrip_and_cow_keeps_old_body() {
     let InodeContent::Chunks(ref mut content) = next.content else {
         panic!()
     };
-    content.runs[0].plaintext_lengths.pop();
-    content.runs.push(ChunkRun {
-        allocation_id: [4; 16],
-        first_chunk: 0,
-        plaintext_lengths: vec![3],
-    });
+    content.extents[1] = ChunkSlice::whole(5, 3, [4; 16], 0);
+    content.size = 8;
     assert_eq!(next.size().unwrap(), 8);
 }
 #[test]
@@ -120,29 +115,38 @@ fn truncation_canonical_mutations_and_version_checks() {
     assert!(InodeBody::decode(&b).is_err());
 }
 #[test]
-fn run_limits_and_index_overflow_are_checked_on_decode_too() {
+fn slice_bounds_and_reference_limits_are_checked_on_decode_too() {
     let mut invalid = Vec::new();
+    for (len, chunk_offset, chunk_len) in [
+        (0, 0, 5),
+        (5, 1, 5),
+        (5, u32::MAX, 5),
+        (
+            5,
+            0,
+            cocryptfs::format::data_chunk::MAX_CHUNK_PLAINTEXT as u32 + 1,
+        ),
+    ] {
+        let mut c = chunks();
+        c.extents[0].len = len;
+        c.extents[0].chunk_offset = chunk_offset;
+        c.extents[0].chunk_len = chunk_len;
+        invalid.push(c);
+    }
     let mut c = chunks();
-    c.runs.clear();
+    c.extents[1].offset = 4;
     invalid.push(c);
     let mut c = chunks();
-    c.runs[0].plaintext_lengths.clear();
+    c.size = 10;
     invalid.push(c);
     let mut c = chunks();
-    c.runs[0].first_chunk = u64::MAX;
+    c.extents[1].index = 0;
+    invalid.push(c); // contradictory object lengths
+    let mut c = chunks();
+    c.extents[1].offset = u64::MAX;
     invalid.push(c);
     let mut c = chunks();
-    c.runs[0].plaintext_lengths = vec![0];
-    invalid.push(c);
-    let mut c = chunks();
-    c.runs[0].plaintext_lengths =
-        vec![cocryptfs::format::data_chunk::MAX_CHUNK_PLAINTEXT as u32 + 1];
-    invalid.push(c);
-    let mut c = chunks();
-    c.runs[0].plaintext_lengths = vec![1; MAX_CHUNK_REFERENCES + 1];
-    invalid.push(c);
-    let mut c = chunks();
-    c.runs = vec![c.runs[0].clone(); MAX_CHUNK_REFERENCES];
+    c.extents = vec![c.extents[0].clone(); MAX_CHUNK_REFERENCES + 1];
     invalid.push(c);
     for c in invalid {
         let b = InodeBody {
@@ -153,6 +157,7 @@ fn run_limits_and_index_overflow_are_checked_on_decode_too() {
         assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
     }
 }
+
 #[test]
 fn inline_limit_kind_extensions_and_debug_redaction() {
     let mut b = body();
@@ -203,7 +208,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v7_matches_independently_encoded_fixtures() {
+fn v8_matches_independently_encoded_fixtures_and_rejects_v7() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())
@@ -211,11 +216,11 @@ fn v7_matches_independently_encoded_fixtures() {
     }
     assert_eq!(
         body().encode().unwrap(),
-        hex(include_str!("fixtures/inode-inline-v7.hex"))
+        hex(include_str!("fixtures/inode-inline-v8.hex"))
     );
     assert_eq!(
         object().encode().unwrap(),
-        hex(include_str!("fixtures/inode-object-v7.hex"))
+        hex(include_str!("fixtures/inode-object-v8.hex"))
     );
     let b = InodeBody {
         content: InodeContent::Chunks(chunks()),
@@ -223,15 +228,15 @@ fn v7_matches_independently_encoded_fixtures() {
     };
     assert_eq!(
         b.encode().unwrap(),
-        hex(include_str!("fixtures/inode-chunks-v7.hex"))
+        hex(include_str!("fixtures/inode-chunks-v8.hex"))
     );
     assert_eq!(
-        InodeBody::decode(&hex(include_str!("fixtures/inode-inline-v1.hex"))),
-        Err(FormatError::UnsupportedVersion(1))
+        InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v7.hex"))),
+        Err(FormatError::UnsupportedVersion(7))
     );
     assert_eq!(
-        InodeObject::decode(&hex(include_str!("fixtures/inode-object-v1.hex"))),
-        Err(FormatError::UnsupportedVersion(1))
+        InodeObject::decode(&hex(include_str!("fixtures/inode-object-v7.hex"))),
+        Err(FormatError::UnsupportedVersion(7))
     );
 }
 
@@ -251,9 +256,8 @@ fn previous_inode_version_is_rejected_and_lengths_need_no_file_maximum() {
         Err(FormatError::UnsupportedVersion(2))
     );
     let mut content = chunks();
-    content.runs[0].first_chunk = u64::MAX;
-    content.runs[0].plaintext_lengths =
-        vec![cocryptfs::format::data_chunk::MAX_CHUNK_PLAINTEXT as u32];
+    content.extents = vec![ChunkSlice::whole(0, 8 * 1024 * 1024, [3; 16], u64::MAX)];
+    content.size = 8 * 1024 * 1024;
     let b = InodeBody {
         content: InodeContent::Chunks(content),
         ..body()
@@ -332,49 +336,21 @@ fn lease_is_directory_only_and_previous_inode_schema_is_rejected() {
 }
 
 #[test]
-fn sparse_holes_are_bounded_ordered_and_align_with_chunk_boundaries() {
+fn sparse_gaps_and_partial_object_references_roundtrip() {
     let mut c = chunks();
-    c.holes = vec![
-        Hole {
-            offset: 0,
-            len: 100,
-        },
-        Hole {
-            offset: 105,
-            len: 1000,
-        },
-        Hole {
-            offset: 1111,
-            len: 1,
-        },
-    ];
-    assert_eq!(c.size().unwrap(), 1112);
+    c.size = 1112;
+    c.extents[0].offset = 100;
+    c.extents[1].offset = 1105;
+    c.extents[1].chunk_offset = 2;
+    c.extents[1].chunk_len = 10;
     let b = InodeBody {
         content: InodeContent::Chunks(c.clone()),
         ..body()
     };
     assert_eq!(InodeBody::decode(&b.encode().unwrap()).unwrap(), b);
-    c.holes[1].offset = 104;
-    assert!(c.size().is_err());
-    c.holes = vec![Hole {
-        offset: 0,
-        len: u64::MAX,
-    }];
-    assert!(c.size().is_err());
-    c.runs.clear();
-    c.holes = vec![Hole {
-        offset: 0,
-        len: 1 << 40,
-    }];
-    assert_eq!(c.size().unwrap(), 1 << 40);
-    c.holes[0].len = 0;
-    assert!(c.size().is_err());
-    let old = include_str!("fixtures/inode-inline-v5.hex")
-        .split_whitespace()
-        .map(|s| u8::from_str_radix(s, 16).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        InodeBody::decode(&old),
-        Err(FormatError::UnsupportedVersion(5))
-    );
+    c.extents.clear();
+    c.size = 1 << 40;
+    assert!(c.validate().is_ok());
+    c.size = u64::MAX;
+    assert!(c.validate().is_err());
 }

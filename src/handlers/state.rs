@@ -520,11 +520,6 @@ pub(super) fn allocation_size(body: &inode::InodeBody) -> u64 {
     match &body.content {
         inode::InodeContent::Inline(b) => b.len() as u64,
         inode::InodeContent::Indexed(root) => root.allocated,
-        inode::InodeContent::Chunks(c) => c
-            .runs
-            .iter()
-            .flat_map(|r| &r.plaintext_lengths)
-            .map(|n| u64::from(*n))
-            .sum(),
+        inode::InodeContent::Chunks(c) => c.extents.iter().map(|p| u64::from(p.len)).sum(),
     }
 }

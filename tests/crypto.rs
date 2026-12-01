@@ -128,19 +128,18 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
                 algorithm: naming::algorithm().unwrap(),
                 key: crypto::random_array().unwrap(),
             },
-            holes: vec![],
-            runs: vec![ChunkRun {
-                allocation_id: crypto::random_array().unwrap(),
-                first_chunk: 10,
-                plaintext_lengths: vec![5, 6],
-            }],
+            size: 11,
+            extents: vec![
+                ChunkSlice::whole(0, 5, [9; 16], 10),
+                ChunkSlice::whole(5, 6, [9; 16], 11),
+            ],
         };
         let mut stored = std::collections::BTreeMap::new();
         for (index, plain) in [b"hello".as_slice(), b" world"].iter().enumerate() {
             let name = naming::chunk(
                 &config.naming,
                 &fs,
-                &config.runs[0].allocation_id,
+                &config.extents[index].allocation,
                 10 + index as u64,
             )
             .unwrap();
@@ -187,14 +186,9 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
             panic!()
         };
         let mut plaintext = Vec::new();
-        for (offset, &len) in config.runs[0].plaintext_lengths.iter().enumerate() {
-            let name = naming::chunk(
-                &config.naming,
-                &fs,
-                &config.runs[0].allocation_id,
-                10 + offset as u64,
-            )
-            .unwrap();
+        for piece in &config.extents {
+            let len = piece.chunk_len;
+            let name = naming::chunk(&config.naming, &fs, &piece.allocation, piece.index).unwrap();
             let bytes = &stored[&name];
             plaintext.extend_from_slice(
                 &objects::open_chunk(

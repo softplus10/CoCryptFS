@@ -9,7 +9,7 @@ use super::{
     pieces,
 };
 use crate::format::{
-    inode::{self, ChunkRun, ChunkedContent, InodeContent},
+    inode::{self, ChunkedContent, InodeContent},
     metadata::{Metadata, Timestamp},
 };
 use std::{collections::BTreeSet, fs::File, path::PathBuf, sync::Arc};
@@ -48,7 +48,9 @@ impl FileSession {
         size: u64,
         cache_dir: PathBuf,
     ) -> Result<Self> {
-        let spool = SpoolStore::new(volume.resources.clone(), file, size)?;
+        let inline = matches!(&base.body.content, InodeContent::Inline(_))
+            || matches!(&base.body.content, InodeContent::Indexed(root) if root.size <= inode::MAX_INLINE_SIZE as u64);
+        let spool = SpoolStore::new(volume.resources.clone(), file, size, inline)?;
         let metadata = base.body.metadata.clone();
         let edits = PendingEdits::new(&base);
         let working_memory = volume.resources.memory(0)?;
@@ -195,6 +197,11 @@ impl FileSession {
         if bytes.is_empty() {
             return Ok(0);
         }
+        // Cached pages can originate before a remote edit even when partial
+        // references keep their old backing object alive. Check the inode itself.
+        if origin.is_some() && self.volume.inode_etag(self.base.body.id).await? != self.base.etag {
+            self.refresh(false).await?;
+        }
         for _ in 0..CAS_ATTEMPTS {
             match self.prepare().await {
                 Err(Error::ChunkMissing) => {
@@ -233,23 +240,11 @@ impl FileSession {
             self.evict_clean_spool()?;
         }
         self.spool.charge(offset, end)?;
-        self.ensure(offset, end).await?;
-        self.spool.charge(offset, end)?;
-        let affected: Vec<u64> = pieces(&self.base.body)
-            .into_iter()
-            .filter(|p| {
-                p.offset < end
-                    && p.offset + u64::from(p.len) > offset
-                    && !self.edits.dirty_base.contains(&p.offset)
-            })
-            .map(|p| p.offset)
-            .collect();
-        self.account_metadata(affected.len() + 8)?;
+        self.account_metadata(8)?;
         let base_size = self.base.body.size()?;
         self.spool.write_all_at(bytes, offset)?;
         self.uploads.invalidate_range(offset, end);
-        self.edits
-            .record_write(offset, end, self.size, base_size, affected);
+        self.edits.record_write(offset, end, self.size, base_size);
         self.metadata.mtime = Timestamp::now();
         self.metadata.ctime = self.metadata.mtime;
         self.size = self.size.max(end);
@@ -285,18 +280,34 @@ impl FileSession {
     }
 
     fn reusable(&self) -> Vec<Piece> {
-        let visible_size = self.spool.visible_size();
-        let mut result: Vec<_> = pieces(&self.base.body)
-            .into_iter()
-            .filter(|p| {
-                !self.edits.dirty_base.contains(&p.offset)
-                    && p.offset + u64::from(p.len) <= visible_size
-                    && p.offset + u64::from(p.len) <= self.size
-            })
-            .collect();
+        let limit = self.spool.visible_size().min(self.size);
+        let mut result = Vec::new();
+        for piece in pieces(&self.base.body) {
+            let Some(piece) = piece.clip(0, limit) else {
+                continue;
+            };
+            let mut retained =
+                IntervalSet::from_ranges([(piece.offset, piece.offset + u64::from(piece.len))]);
+            retained.subtract(&self.edits.ranges);
+            result.extend(retained.iter().filter_map(|&(a, b)| piece.clip(a, b)));
+        }
         result.extend(self.uploads.staged_pieces().cloned());
         result.sort_by_key(|p| p.offset);
-        result
+        let mut merged: Vec<Piece> = Vec::new();
+        for piece in result {
+            if let Some(last) = merged.last_mut()
+                && last.offset + u64::from(last.len) == piece.offset
+                && last.allocation == piece.allocation
+                && last.index == piece.index
+                && last.chunk_len == piece.chunk_len
+                && last.chunk_offset + last.len == piece.chunk_offset
+            {
+                last.len += piece.len;
+            } else {
+                merged.push(piece);
+            }
+        }
+        merged
     }
 
     fn gaps(&self) -> Vec<(u64, u64)> {
@@ -536,7 +547,6 @@ impl FileSession {
         self.volume.delete_objects(retired).await;
         // Shrinking accounting after publication cannot fail.
         let _ = self.account_metadata(0);
-        self.evict_clean_spool()?;
         Ok(())
     }
 
@@ -551,50 +561,26 @@ impl FileSession {
         if next.len() > crate::format::file_index::MAX_ENTRIES as usize {
             return Err(Error::TooLarge);
         }
-        // No dangling reference may become visible, even after task failure.
-        let mut cursor = 0;
-        let mut runs: Vec<ChunkRun> = Vec::new();
-        for p in next {
-            if p.offset < cursor {
-                return Err(Error::Invalid);
-            }
-            cursor = p.offset + u64::from(p.len);
-            if let Some(last) = runs.last_mut()
-                && last.allocation_id == p.allocation
-                && last.first_chunk + last.plaintext_lengths.len() as u64 == p.index
-            {
-                last.plaintext_lengths.push(p.len);
-                continue;
-            }
-            runs.push(ChunkRun {
-                allocation_id: p.allocation,
-                first_chunk: p.index,
-                plaintext_lengths: vec![p.len],
-            });
-        }
-        if cursor > self.size || !self.uploads.all_ready() {
+        if !self.uploads.all_ready() {
             return Err(Error::Invalid);
         }
-        let naming = self.uploads.resolve_naming(&self.base)?;
         let chunks = ChunkedContent {
-            naming,
-            runs,
-            holes: self.edits.holes_as_format(),
+            naming: self.uploads.resolve_naming(&self.base)?,
+            size: self.size,
+            extents: next,
         };
-        if chunks.size()? != self.size {
-            return Err(Error::Invalid);
-        }
+        chunks.validate()?;
         Ok(InodeContent::Chunks(chunks))
     }
 
     fn retired_chunks(&self, next: &inode::InodeBody) -> Result<BTreeSet<String>> {
         let names = |body: &inode::InodeBody| -> Result<BTreeSet<String>> {
-            let InodeContent::Chunks(config) = &body.content else {
+            let Some(naming) = super::data_naming(body) else {
                 return Ok(BTreeSet::new());
             };
             pieces(body)
                 .iter()
-                .map(|p| self.volume.chunk_name(&config.naming, p))
+                .map(|p| self.volume.chunk_name(naming, p))
                 .collect()
         };
         let mut retired = names(&self.base.body)?;

@@ -241,3 +241,49 @@ async fn inventory_rejects_malformed_pagination_scope_and_sizes() {
         assert!(connection.list_page("unit/", Some("0")).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn gc_preserves_partial_objects_through_index_promotion_and_deletes_last_reference() {
+    let server = Server::new();
+    let v = volume(&server).await;
+    let loaded = v.create(v.root, "slices", inode::FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut file = v.file(loaded, &server.cache).unwrap();
+    let mut expected = vec![6; 128 * 1024];
+    file.write(0, &expected).await.unwrap();
+    file.commit().await.unwrap();
+    let original = chunk_names(&v, &file.base.body).remove(0);
+    // 600 separated one-byte patches create over 1,024 logical extents.
+    for i in 0..600 {
+        file.write((i * 2) as u64, &[i as u8]).await.unwrap();
+        expected[i * 2] = i as u8;
+    }
+    file.commit().await.unwrap();
+    assert!(matches!(
+        v.load(id).await.unwrap().body.content,
+        InodeContent::Indexed(_)
+    ));
+    let loaded = v.load(id).await.unwrap();
+    let mut reader = v.file(loaded, &server.cache).unwrap();
+    assert_eq!(reader.read(0, expected.len()).await.unwrap(), expected);
+    assert_eq!(
+        v.collect_garbage(sweep())
+            .await
+            .unwrap()
+            .unreferenced_objects,
+        0
+    );
+    assert!(server.state.objects.lock().unwrap().contains_key(&original));
+    file.write(0, &vec![9; 128 * 1024]).await.unwrap();
+    file.commit().await.unwrap();
+    assert!(!server.state.objects.lock().unwrap().contains_key(&original));
+    // A collapsing COW tree can leave unpublished intermediate pages. Offline
+    // GC may sweep those, but must keep every currently referenced object.
+    v.collect_garbage(sweep()).await.unwrap();
+    assert_eq!(v.collect_garbage(sweep()).await.unwrap().deleted_objects, 0);
+    let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(
+        reader.read(0, 128 * 1024).await.unwrap(),
+        vec![9; 128 * 1024]
+    );
+}

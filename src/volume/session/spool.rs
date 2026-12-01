@@ -1,11 +1,13 @@
 //! Local anonymous plaintext spool and bounded read-ahead chunk caching.
-use super::super::{Error, Loaded, Piece, Result, Volume, pieces, resources};
+use super::super::{
+    Error, Loaded, Piece, Result, Volume, intervals::IntervalSet, pieces, resources,
+};
 use crate::{
     crypto::objects,
     format::inode::{self, InodeContent},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     os::{fd::AsRawFd, unix::fs::FileExt},
     sync::Arc,
@@ -13,25 +15,30 @@ use std::{
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
-type ReadTasks = JoinSet<Result<(u64, Piece, Zeroizing<Vec<u8>>, resources::Memory)>>;
+type ReadTasks = JoinSet<Result<(Vec<Piece>, Zeroizing<Vec<u8>>, resources::Memory)>>;
 
 pub(super) struct SpoolStore {
     file: File,
     accounting: resources::Spool,
-    cached: BTreeSet<u64>,
+    cached: IntervalSet,
     visible_size: u64,
 }
 
 impl SpoolStore {
-    pub fn new(resources: Arc<resources::Resources>, file: File, size: u64) -> Result<Self> {
+    pub fn new(
+        resources: Arc<resources::Resources>,
+        file: File,
+        size: u64,
+        inline: bool,
+    ) -> Result<Self> {
         let mut accounting = resources::Spool::new(resources);
-        if size <= inode::MAX_INLINE_SIZE as u64 {
+        if inline {
             accounting.charge(0, size)?;
         }
         Ok(Self {
             file,
             accounting,
-            cached: BTreeSet::new(),
+            cached: IntervalSet::from_ranges(if inline { vec![(0, size)] } else { vec![] }),
             visible_size: size,
         })
     }
@@ -54,8 +61,9 @@ impl SpoolStore {
         Ok(())
     }
 
-    pub fn write_all_at(&self, bytes: &[u8], offset: u64) -> Result<()> {
+    pub fn write_all_at(&mut self, bytes: &[u8], offset: u64) -> Result<()> {
         self.file.write_all_at(bytes, offset)?;
+        self.cached.insert(offset, offset + bytes.len() as u64);
         Ok(())
     }
 
@@ -66,13 +74,14 @@ impl SpoolStore {
     pub fn set_len(&mut self, size: u64) -> Result<()> {
         self.file.set_len(size)?;
         self.accounting.truncate(size);
+        self.cached.truncate(size);
         self.visible_size = self.visible_size.min(size);
         Ok(())
     }
 
     pub fn reset_after_commit(&mut self, size: u64) {
         self.visible_size = size;
-        self.cached.clear();
+        self.cached.truncate(size);
     }
 
     /// Punch holes in the local spool when the session is clean.
@@ -109,33 +118,65 @@ impl SpoolStore {
         working_memory: &mut resources::Memory,
         other_meta_count: usize,
     ) -> Result<()> {
+        let mut needed = IntervalSet::from_ranges([(start, end.min(self.visible_size))]);
+        needed.subtract(&self.cached);
+        if needed.is_empty() {
+            return Ok(());
+        }
         let (naming, all, _index_memory) = match &base.body.content {
             InodeContent::Chunks(c) => (c.naming.clone(), pieces(&base.body), vec![]),
             InodeContent::Indexed(root) if root.size > inode::MAX_INLINE_SIZE as u64 => {
-                let naming = root.naming.clone();
                 let (pieces, memory) = volume.indexed_read_pieces(base, start, end).await?;
-                (naming, pieces, memory)
+                (root.naming.clone(), pieces, memory)
             }
             _ => return Ok(()),
         };
-        let selected: Vec<_> = all
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.offset < end && p.offset + u64::from(p.len) > start)
-            .map(|(i, _)| i)
-            .collect();
+        let prefetch = if matches!(base.body.content, InodeContent::Indexed(_)) {
+            1
+        } else {
+            4
+        };
         let mut wanted = BTreeSet::new();
-        for i in selected {
-            for (j, p) in all.iter().enumerate().skip(i).take(4) {
-                if !self.cached.contains(&p.offset) && p.offset < self.visible_size {
-                    wanted.insert(j);
+        for (i, piece) in all.iter().enumerate() {
+            if !needed
+                .iter()
+                .any(|&(a, b)| piece.offset < b && piece.offset + u64::from(piece.len) > a)
+            {
+                continue;
+            }
+            for p in all.iter().skip(i).take(prefetch) {
+                if p.offset >= self.visible_size {
+                    continue;
+                }
+                let mut missing = IntervalSet::from_ranges([(
+                    p.offset,
+                    (p.offset + u64::from(p.len)).min(self.visible_size),
+                )]);
+                missing.subtract(&self.cached);
+                if !missing.is_empty() {
+                    wanted.insert((p.allocation, p.index));
                 }
             }
         }
-        let reservation: Vec<_> = wanted
-            .iter()
-            .map(|&i| {
-                let p = &all[i];
+        // Authenticate each physical object once, then scatter its slices into
+        // their logical positions. Never overwrite dirty or already cached bytes.
+        let mut groups: BTreeMap<_, Vec<Piece>> = BTreeMap::new();
+        for p in all {
+            if wanted.contains(&(p.allocation, p.index)) && p.offset < self.visible_size {
+                let group = groups.entry((p.allocation, p.index)).or_default();
+                if group
+                    .first()
+                    .is_some_and(|q: &Piece| q.chunk_len != p.chunk_len)
+                {
+                    return Err(Error::Invalid);
+                }
+                group.push(p);
+            }
+        }
+        let reservation: Vec<_> = groups
+            .values()
+            .flatten()
+            .map(|p| {
                 (
                     p.offset,
                     (p.offset + u64::from(p.len)).min(self.visible_size),
@@ -144,19 +185,20 @@ impl SpoolStore {
             .collect();
         self.accounting.charge_many(&reservation)?;
         let mut tasks = JoinSet::new();
-        for i in wanted {
-            let piece = all[i].clone();
-            let name = volume.chunk_name(&naming, &piece)?;
+        for group in groups.into_values() {
+            let piece = &group[0];
+            let chunk_len = piece.chunk_len;
+            let name = volume.chunk_name(&naming, piece)?;
             let key = base.key.clone();
             let suite = base.suite.clone();
             let task_volume = volume.clone();
             tasks.spawn(async move {
                 let memory = task_volume
                     .resources
-                    .work_memory(u64::from(piece.len) * 3 + 256)?;
+                    .work_memory(u64::from(chunk_len) * 3 + 256)?;
                 let bytes = task_volume
                     .store
-                    .get_data(&name, piece.len as usize + 64)
+                    .get_data(&name, chunk_len as usize + 64)
                     .await?
                     .ok_or(Error::ChunkMissing)?
                     .bytes;
@@ -165,10 +207,10 @@ impl SpoolStore {
                     &task_volume.fs_id,
                     &name,
                     &suite,
-                    piece.len,
+                    chunk_len,
                     &bytes,
                 )?;
-                Ok::<_, Error>((piece.offset, piece, plaintext, memory))
+                Ok::<_, Error>((group, plaintext, memory))
             });
             if tasks.len() >= volume.parallelism {
                 self.receive_read(&mut tasks, working_memory, other_meta_count)
@@ -188,13 +230,22 @@ impl SpoolStore {
         working_memory: &mut resources::Memory,
         other_meta_count: usize,
     ) -> Result<()> {
-        let (offset, piece, bytes, _memory) =
-            tasks.join_next().await.ok_or(Error::Invalid)???;
-        let len = (self.visible_size - piece.offset).min(u64::from(piece.len)) as usize;
-        self.file.write_all_at(&bytes[..len], piece.offset)?;
-        let count = self.cached.len() + other_meta_count + 1;
-        working_memory.resize((count as u64).checked_mul(128).ok_or(Error::TooLarge)?)?;
-        self.cached.insert(offset);
+        let (pieces, bytes, _memory) = tasks.join_next().await.ok_or(Error::Invalid)???;
+        for piece in pieces {
+            let mut missing = IntervalSet::from_ranges([(
+                piece.offset,
+                (piece.offset + u64::from(piece.len)).min(self.visible_size),
+            )]);
+            missing.subtract(&self.cached);
+            for &(start, end) in missing.iter() {
+                let source = (u64::from(piece.chunk_offset) + start - piece.offset) as usize;
+                let count = self.cached.len() + other_meta_count + 2;
+                working_memory.resize((count as u64).checked_mul(128).ok_or(Error::TooLarge)?)?;
+                self.file
+                    .write_all_at(&bytes[source..source + (end - start) as usize], start)?;
+                self.cached.insert(start, end);
+            }
+        }
         Ok(())
     }
 }

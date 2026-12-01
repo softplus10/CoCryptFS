@@ -162,39 +162,22 @@ pub struct Loaded {
     index: Option<Arc<file_index::IndexState>>,
     _memory: Arc<resources::Memory>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Piece {
-    offset: u64,
-    len: u32,
-    allocation: [u8; 16],
-    index: u64,
+type Piece = crate::format::inode::ChunkSlice;
+
+fn data_naming(body: &InodeBody) -> Option<&NamingConfig> {
+    match &body.content {
+        InodeContent::Chunks(c) => Some(&c.naming),
+        InodeContent::Indexed(c) => Some(&c.naming),
+        _ => None,
+    }
 }
 fn pieces(body: &InodeBody) -> Vec<Piece> {
-    let mut result = Vec::new();
-    let mut offset = 0;
-    if let InodeContent::Chunks(c) = &body.content {
-        let mut holes = c.holes.iter().peekable();
-        for run in &c.runs {
-            for (i, &len) in run.plaintext_lengths.iter().enumerate() {
-                while let Some(h) = holes.peek() {
-                    if h.offset != offset {
-                        break;
-                    }
-                    offset += h.len;
-                    holes.next();
-                }
-                result.push(Piece {
-                    offset,
-                    len,
-                    allocation: run.allocation_id,
-                    index: run.first_chunk + i as u64,
-                });
-                offset += u64::from(len);
-            }
-        }
+    match &body.content {
+        InodeContent::Chunks(c) => c.extents.clone(),
+        _ => vec![],
     }
-    result
 }
+
 impl Volume {
     pub(super) async fn delete_objects(&self, names: impl IntoIterator<Item = String>) {
         let mut jobs = tokio::task::JoinSet::new();

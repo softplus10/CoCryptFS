@@ -4,7 +4,7 @@ use crate::{
     crypto::{self, objects},
     format::{
         file_index::{Child, FANOUT, FileRoot, MAX_ENTRIES, MAX_HEIGHT, Page, Record, Root, Value},
-        inode::{self, ChunkRun, ChunkedContent, Hole, InodeContent, Mutation},
+        inode::{self, ChunkedContent, InodeContent, Mutation},
     },
     storage::s3::PutResult,
 };
@@ -32,6 +32,8 @@ impl Volume {
                 len: c.len,
                 allocation: c.id,
                 index: 0,
+                chunk_offset: 0,
+                chunk_len: c.len,
             },
         )
     }
@@ -134,17 +136,10 @@ impl Volume {
                 }
                 Page::Leaf(records) => {
                     for r in records {
-                        if r.end > start && r.start < end {
-                            let Value::Extent { allocation, index } = r.value else {
-                                return Err(Error::Invalid);
-                            };
-                            pieces.push(Piece {
-                                offset: r.start,
-                                len: (r.end - r.start) as u32,
-                                allocation,
-                                index,
-                            });
+                        if r.end > root.size {
+                            return Err(Error::Invalid);
                         }
+                        pieces.push(r.piece()?);
                     }
                 }
             }
@@ -169,38 +164,17 @@ impl Volume {
         let versions = self
             .index_records(l, &root.versions, &mut cache, None)
             .await?;
-        let mut runs: Vec<ChunkRun> = vec![];
-        let mut holes = vec![];
-        let mut cursor = 0;
-        let mut allocated = 0;
-        for r in extents {
-            let Value::Extent { allocation, index } = r.value else {
-                return Err(Error::Invalid);
-            };
-            if r.start < cursor || r.end > root.size {
-                return Err(Error::Invalid);
-            };
-            if cursor < r.start {
-                holes.push(Hole {
-                    offset: cursor,
-                    len: r.start - cursor,
-                });
-            }
-            if let Some(last) = runs.last_mut()
-                && last.allocation_id == allocation
-                && last.first_chunk + last.plaintext_lengths.len() as u64 == index
-            {
-                last.plaintext_lengths.push((r.end - r.start) as u32);
-            } else {
-                runs.push(ChunkRun {
-                    allocation_id: allocation,
-                    first_chunk: index,
-                    plaintext_lengths: vec![(r.end - r.start) as u32],
-                });
-            }
-            allocated += r.end - r.start;
-            cursor = r.end;
-        }
+        let pieces = extents
+            .iter()
+            .map(Record::piece)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let allocated: u64 = pieces.iter().map(|p| u64::from(p.len)).sum();
+        let content = ChunkedContent {
+            naming: root.naming.clone(),
+            size: root.size,
+            extents: pieces,
+        };
+        content.validate()?;
         let mut mutations: BTreeMap<u64, Mutation> = BTreeMap::new();
         for r in versions {
             let Value::Version(generation) = r.value else {
@@ -237,21 +211,12 @@ impl Volume {
         if root.size <= inode::MAX_INLINE_SIZE as u64 {
             l.body.content = InodeContent::Inline(root.inline.clone());
         } else {
-            if cursor < root.size {
-                holes.push(Hole {
-                    offset: cursor,
-                    len: root.size - cursor,
-                });
-            }
             if allocated != root.allocated {
                 return Err(Error::Invalid);
-            };
-            l.body.content = InodeContent::Chunks(ChunkedContent {
-                naming: root.naming.clone(),
-                runs,
-                holes,
-            });
+            }
+            l.body.content = InodeContent::Chunks(content);
         }
+
         l.index = Some(Arc::new(IndexState {
             root,
             pages: cache,
@@ -471,14 +436,7 @@ impl Volume {
         };
         let extents = super::pieces(&body)
             .into_iter()
-            .map(|p| Record {
-                start: p.offset,
-                end: p.offset + u64::from(p.len),
-                value: Value::Extent {
-                    allocation: p.allocation,
-                    index: p.index,
-                },
-            })
+            .map(|p| Record::extent(&p))
             .collect::<Vec<_>>();
         let allocated = extents.iter().map(|r| r.end - r.start).sum();
         let mut versions = vec![];

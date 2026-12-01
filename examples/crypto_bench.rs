@@ -83,12 +83,10 @@ fn main() {
         mutations: vec![],
         content: InodeContent::Chunks(ChunkedContent {
             naming: naming.clone(),
-            holes: vec![],
-            runs: vec![ChunkRun {
-                allocation_id: [4; 16],
-                first_chunk: 0,
-                plaintext_lengths: vec![8 * 1048576; 1280],
-            }],
+            size: 10 * 1024 * 1024 * 1024,
+            extents: (0..1280)
+                .map(|i| ChunkSlice::whole(i * 8 * 1048576, 8 * 1048576, [4; 16], i))
+                .collect(),
         }),
         extensions: vec![],
     };
