@@ -18,6 +18,10 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
             record_offset: 0,
             chunk_offset: 0,
             chunk_len: 10,
+            data: cocryptfs::format::inode::DataContext {
+                id: [8; 16],
+                key: [9; 32],
+            },
         },
     }]);
     let bytes = page.encode().unwrap();
@@ -96,6 +100,10 @@ fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
                 record_offset: 3,
                 chunk_offset,
                 chunk_len,
+                data: cocryptfs::format::inode::DataContext {
+                    id: [8; 16],
+                    key: [9; 32],
+                },
             },
         }])
     };

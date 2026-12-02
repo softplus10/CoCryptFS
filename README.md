@@ -136,14 +136,14 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 - [Header v4](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
-- [Inode v10/UUID data packs](docs/object-format.md): wrapped per-inode key, common
+- [Inode v11/UUID data packs](docs/object-format.md): wrapped per-inode key, common
   inode/data encryption profile, inline data or partial-record slice extents.
   UUID-named packs contain independent nonce/ciphertext/tag records; private
   metadata pages retain keyed allocation/index names.
 - [UUID data packs](docs/data-packs.md): shared immutable packs, record-local range
   reads and volume-wide GC.
 - [Whole-file COW clones](docs/copy-on-write.md): independent inode keys with shared
-  data IDs/keys and immutable records; `clone SOURCE DESTINATION` in one volume.
+  immutable-record capabilities; `clone SOURCE DESTINATION` in one volume.
 - [Offline snapshots](docs/offline-snapshots.md): read-only metadata copies, shared
   data packs, catalog-based GC retention and restoration into a new directory.
 - [Crypto profiles and key hierarchy](docs/crypto.md): XChaCha20-Poly1305,
@@ -158,7 +158,8 @@ rotation and revocation remain future work. The cryptographic integration has
 not received a security audit.
 
 This project is in development; backward format compatibility is not required.
-Inode v10 separates file data IDs/keys from inode identity for COW clones and rejects v1–v9 volumes.
+Inode v11 stores independent record keys in encrypted extents; new writes never
+reuse keys known to a clone. Previous experimental inode versions are rejected.
 Recreate disposable test volumes or export with the old client before upgrading.
 See the [object format](docs/object-format.md) and [file index](docs/file-index.md).
 

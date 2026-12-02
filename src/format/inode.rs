@@ -13,7 +13,7 @@ use codec::{bounded_bytes, serialize_bytes};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
@@ -40,9 +40,6 @@ pub struct InodeBody {
     pub id: [u8; 16],
     pub kind: u8,
     pub generation: u64,
-    /// Regular-file data identity/key, protected by this inode's encrypted body.
-    /// Whole-file clones retain this context but receive an independent inode key.
-    pub data: Option<DataContext>,
     pub content: InodeContent,
     pub metadata: super::metadata::Metadata,
     pub lease: Option<DirectoryLease>,
@@ -60,7 +57,6 @@ impl fmt::Debug for InodeBody {
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("generation", &self.generation)
-            .field("data", &self.data)
             .field("content", &self.content)
             .field("metadata", &self.metadata)
             .field("lease", &self.lease)
@@ -69,7 +65,7 @@ impl fmt::Debug for InodeBody {
     }
 }
 
-/// Shared immutable-record context. Never store outside an encrypted inode body.
+/// One immutable record's identity/key. Store only in encrypted extent metadata.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DataContext {
     pub id: [u8; 16],
@@ -136,10 +132,17 @@ pub struct ChunkSlice {
     pub record_offset: u32,
     pub chunk_offset: u32,
     pub chunk_len: u32,
+    pub data: DataContext,
 }
 
 impl ChunkSlice {
-    pub fn whole(offset: u64, len: u32, object: [u8; 16], record_offset: u32) -> Self {
+    pub fn whole(
+        offset: u64,
+        len: u32,
+        object: [u8; 16],
+        record_offset: u32,
+        data: DataContext,
+    ) -> Self {
         Self {
             offset,
             len,
@@ -147,11 +150,13 @@ impl ChunkSlice {
             record_offset,
             chunk_offset: 0,
             chunk_len: len,
+            data,
         }
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.object == [0; 16]
+            || self.data.id == [0; 16]
             || self
                 .record_offset
                 .checked_add(self.chunk_len)
@@ -209,10 +214,13 @@ impl ChunkedContent {
                 return Err(FormatError::Invalid("slice extent order"));
             }
             if objects
-                .insert((extent.object, extent.record_offset), extent.chunk_len)
-                .is_some_and(|previous| previous != extent.chunk_len)
+                .insert(
+                    (extent.object, extent.record_offset),
+                    (extent.chunk_len, &extent.data),
+                )
+                .is_some_and(|previous| previous != (extent.chunk_len, &extent.data))
             {
-                return Err(FormatError::Invalid("inconsistent chunk length"));
+                return Err(FormatError::Invalid("inconsistent record context"));
             }
             cursor = end;
         }
@@ -294,11 +302,6 @@ impl InodeBody {
     fn validate(&self) -> Result<()> {
         if !matches!(self.kind, FILE | DIRECTORY | SYMLINK) {
             return Err(FormatError::Invalid("inode kind"));
-        }
-        if (self.kind == FILE) != self.data.is_some()
-            || self.data.as_ref().is_some_and(|d| d.id == [0; 16])
-        {
-            return Err(FormatError::Invalid("file data context"));
         }
         if let Some(lease) = &self.lease {
             if self.kind != DIRECTORY || lease.owner == [0; 16] {

@@ -47,8 +47,8 @@ GC or protect an open snapshot against concurrent delete/collection.
 Restore requires existing parent directories and an unused destination name.
 It copies the entire saved root beneath that new directory, preserving numeric
 uid/gid/mode, timestamps, hard-link aliases, inline data, sparse holes and raw
-symlink targets. IDs and metadata keys are fresh; restored file data contexts and
-record references are shared. Absolute symlink targets stay absolute. Restored
+symlink targets. IDs and metadata keys are fresh; restored immutable-record keys and
+references are shared. Absolute symlink targets stay absolute. Restored
 files can be edited independently like COW clones. In-place rollback and read-only
 FUSE snapshot mounts are outside this implementation.
 
@@ -86,7 +86,7 @@ Names and summaries are encrypted; ciphertext is bounded to the existing metadat
 limit. Duplicate names/IDs, invalid timestamps, nil IDs and zero inode counts fail
 validation before a catalog can be published.
 
-Saved trees retain inode v10, file-index page v3, directory payload v1/v2 and
+Saved trees retain inode v11, file-index page v4, directory payload v1/v2 and
 metadata chunk v2. Each saved inode receives a fresh metadata key. Existing body
 IDs are retained within the snapshot namespace, so hard links keep their identity.
 Operational directory leases are cleared. File mutation history and POSIX metadata
@@ -94,7 +94,8 @@ are preserved. Private index pages are rebuilt rather than retaining live pages
 that normal writers can delete. Inode/page AEAD binds the actual snapshot object
 key; encrypted objects are resealed, never byte-copied to another S3 key.
 
-File `data_id`, `data_key`, cipher suite and extents stay unchanged. Data GETs use
+Each referenced record's `data_id`/key, cipher suite and extents stay unchanged.
+Future live/restored writes use fresh record keys, outside the saved capabilities. Data GETs use
 the live pack prefix and original record AAD, even while metadata is read from
 the snapshot prefix. Creating or restoring a snapshot performs no data-record
 GET/PUT and needs no plaintext file spool. Small inline contents are part of the

@@ -22,7 +22,6 @@ pub(super) struct Snapshot {
 }
 struct Record {
     piece: Piece,
-    data: crate::format::inode::DataContext,
     suite: Algorithm,
     snapshot: Snapshot,
 }
@@ -64,7 +63,17 @@ impl PackWriter {
             return Err(Error::Invalid);
         }
         let nonce_size = crypto::encryption::nonce_size(&base.suite)?;
-        let data = base.body.data.as_ref().ok_or(Error::Invalid)?;
+        // Allocate all record capabilities before changing the pending pack. An
+        // RNG failure must not strand an earlier submission or its receipt.
+        let contexts = snapshots
+            .iter()
+            .map(|_| {
+                Ok(crate::format::inode::DataContext {
+                    id: crypto::random_uuid()?,
+                    key: crypto::random_array()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let fresh_id = crypto::random_uuid()?;
         let mut pending = self.pending.lock().unwrap();
         let previous = if pending
@@ -84,15 +93,14 @@ impl PackWriter {
             status: watch::channel(None).0,
         });
         let mut pieces = Vec::with_capacity(snapshots.len());
-        for snapshot in snapshots {
+        for (snapshot, data) in snapshots.into_iter().zip(contexts) {
             let len = snapshot.bytes.len() as u32;
-            let piece = Piece::whole(snapshot.offset, len, pack.id, pack.encoded_bytes);
+            let piece = Piece::whole(snapshot.offset, len, pack.id, pack.encoded_bytes, data);
             pack.encoded_bytes += len + nonce_size as u32 + crypto::encryption::TAG_SIZE as u32;
             pack.plaintext_bytes += len as usize;
             pieces.push(piece.clone());
             pack.records.push(Record {
                 piece,
-                data: data.clone(),
                 suite: base.suite.clone(),
                 snapshot,
             });
@@ -139,7 +147,7 @@ impl PackWriter {
                     for record in pack.records {
                         let context = RecordContext {
                             filesystem_id: &fs,
-                            data_id: &record.data.id,
+                            data_id: &record.piece.data.id,
                             object_key: &encrypt_name,
                             offset: record.piece.record_offset,
                         };
@@ -147,7 +155,7 @@ impl PackWriter {
                             return Err(Error::Invalid);
                         }
                         encoded.extend_from_slice(&objects::seal_record(
-                            &crypto::SecretKey::from_bytes(record.data.key),
+                            &crypto::SecretKey::from_bytes(record.piece.data.key),
                             &context,
                             &record.suite,
                             &record.snapshot.bytes,

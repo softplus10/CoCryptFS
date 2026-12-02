@@ -461,14 +461,6 @@ impl Volume {
                 id,
                 kind,
                 generation: 0,
-                data: if kind == inode::FILE {
-                    Some(inode::DataContext {
-                        id: crypto::random_uuid()?,
-                        key: crypto::random_array()?,
-                    })
-                } else {
-                    None
-                },
                 metadata,
                 lease: None,
                 deleted: false,

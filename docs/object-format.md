@@ -1,7 +1,8 @@
-# Inode v10 and data-chunk v2 formats
+# Inode v11 and data-chunk v2 formats
 
-Experimental; inode v1–v9 are rejected. Inode v10 adds an independent data ID/key
-for whole-file COW clones, retaining UUID packs, authenticated slice extents,
+Experimental; inode v1–v10 are rejected. Inode v11 stores independent record
+IDs/keys in encrypted extent metadata so clones never retain a future-write key.
+It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
 directory leases and numeric POSIX metadata. Header remains v4.
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The experimental
@@ -11,7 +12,7 @@ object publication and basic POSIX metadata. Multi-object transactions remain de
 ## Inode envelope
 
 `COCFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 10, followed by canonical Postcard:
+version 11, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -23,17 +24,17 @@ InodeObject {
 
 The random 32-byte inode key is wrapped using a master-key-derived wrapping key.
 Distinct body and metadata-page keys are derived from that inode key using HKDF.
-Regular files store a separate random data key and data ID inside the encrypted
-body. Data-record keys derive from that data key, never the inode key. Wrapping
+Each immutable record has a fresh random key and ID stored in its encrypted
+extent metadata (flat inode or file-index leaf). Record encryption keys derive
+from that record key, never the inode key or a file-wide writer key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `COCFSINB` frame, version 10:
+Decrypted body has its own `COCFSINB` frame, version 11:
 
 ```
 InodeBody {
   id: [u8;16], kind:u8, generation:u64,
-  data: Option<DataContext>,         // Some for regular files, None otherwise
   content: InodeContent,
   metadata: Metadata,
   lease: Option<DirectoryLease>,
@@ -53,6 +54,7 @@ ChunkSlice {
   offset:u64, len:u32,               // logical file range
   object:[u8;16], record_offset:u32, // pack UUID and record byte position
   chunk_offset:u32, chunk_len:u32,   // source offset and complete plaintext length
+  data:DataContext,                 // this record only; never a future-write key
 }
 ```
 
@@ -64,7 +66,7 @@ Extents are ordered and nonoverlapping, within the authenticated file size.
 Gaps read as sparse zeroes and require no objects or hole descriptors. Empty files
 use Inline([]); a large all-hole file has an empty extent list. Each slice must
 fit its source object (`chunk_offset + len <= chunk_len`); references to the same
-record must agree on `chunk_len`. A UUID pack can contain independently encrypted
+record must agree on `chunk_len` and its complete data context (ID/key). A UUID pack can contain independently encrypted
 records from several inodes. Nonces live in record headers; inode extents contain
 no nonce. See [UUID data packs](data-packs.md) for AAD, range reads and GC.
 
@@ -94,17 +96,16 @@ logical range. Adjacent slices of one record with contiguous source offsets merg
 Volume header (v4)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
-    └── inode object (v10; ETag CAS)
+    └── inode object (v11; ETag CAS)
         ├── wrapped_inode_key
         ├── protected (encrypted InodeBody)
         │   ├── id, kind, generation
-        │   ├── data?: independent data ID/key (retained by COW clones)
         │   ├── metadata: uid, gid, mode, atime, mtime, ctime, created
         │   ├── lease?, deleted, nlink
         │   ├── mutations: generation, size_changed, attribute_fields, ranges
         │   ├── content
         │   │   ├── Inline: bytes (small file / directory payload / symlink)
-        │   │   ├── Chunks: size, ordered ChunkSlice[]
+        │   │   ├── Chunks: size, ordered ChunkSlice[] (record IDs/keys)
         │   │   └── Indexed: FileRoot
         │   │       ├── size, allocated, inline
         │   │       ├── extents root -> COW branch/leaf pages -> slice records
@@ -116,7 +117,7 @@ Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The volume header and directory payload schemas are unchanged. Inode v1–v9 and
+The volume header and directory payload schemas are unchanged. Inode v1–v10 and
 file-index page v2 are rejected; development volumes must be recreated or exported
 using their old client. There is no compatibility reader or automatic migration.
 
@@ -146,9 +147,9 @@ AAD is raw domain then canonical Postcard tuple. Version is u16; expected chunk
 plaintext length is u32. `metadata` in these contexts excludes the region's own
 ciphertext. Every context binds the trusted filesystem ID and exact S3 key.
 
-- `CoCryptFS/inode-key\0`: `(10, fs_id, object_key,
+- `CoCryptFS/inode-key\0`: `(11, fs_id, object_key,
   (wrapping_algorithm, wrapping_nonce, extensions))`.
-- `CoCryptFS/inode-body\0`: `(10, fs_id, object_key,
+- `CoCryptFS/inode-body\0`: `(11, fs_id, object_key,
   (full_wrapped_key_region, body_algorithm, body_nonce, extensions))`.
 - `CoCryptFS/pack-record\0`: `(2, fs_id, object_key,
   (data_id, record_offset, common_algorithm, record_nonce, plaintext_length))`.

@@ -119,10 +119,7 @@ impl PendingEdits {
         {
             return Err(Error::Conflict);
         }
-        if latest.suite != base.suite
-            || latest.key.0 != base.key.0
-            || latest.body.data != base.body.data
-        {
+        if latest.suite != base.suite || latest.key.0 != base.key.0 {
             return Err(Error::Conflict);
         }
         Ok(())

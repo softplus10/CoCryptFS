@@ -151,7 +151,7 @@ async fn restore_preserves_metadata_hardlinks_symlinks_and_sparse_files_with_fre
     assert_ne!(alias.id, id);
     let copy = v.load(alias.id).await.unwrap();
     assert_eq!(copy.body.metadata, original.body.metadata);
-    assert_eq!(copy.body.data, original.body.data);
+    assert_eq!(pieces(&copy.body), pieces(&original.body));
     assert_eq!(copy.body.nlink, 2);
     let link = v.lookup(restored.body.id, "link").await.unwrap().unwrap();
     assert_eq!(v.readlink(link.id).await.unwrap(), b"dir/file");

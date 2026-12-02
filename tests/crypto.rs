@@ -123,20 +123,20 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
         let fs = header.filesystem_id;
         let inode_name = naming::inode(&unlocked.config.naming, &fs, &root).unwrap();
         let inode_key = SecretKey::generate().unwrap();
-        let data = DataContext {
-            id: [8; 16],
+        let data = || DataContext {
+            id: crypto::random_uuid().unwrap(),
             key: crypto::random_array().unwrap(),
         };
-        let data_key = SecretKey::from_bytes(data.key);
         let config = ChunkedContent {
             size: 11,
             extents: vec![
-                ChunkSlice::whole(0, 5, [9; 16], 0),
+                ChunkSlice::whole(0, 5, [9; 16], 0, data()),
                 ChunkSlice::whole(
                     5,
                     6,
                     [9; 16],
                     (5 + enc::nonce_size(&suite).unwrap() + enc::TAG_SIZE) as u32,
+                    data(),
                 ),
             ],
         };
@@ -145,19 +145,24 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
         for (index, plain) in [b"hello".as_slice(), b" world"].iter().enumerate() {
             let context = cocryptfs::format::data_chunk::RecordContext {
                 filesystem_id: &fs,
-                data_id: &data.id,
+                data_id: &config.extents[index].data.id,
                 object_key: &name,
                 offset: config.extents[index].record_offset,
             };
             stored.extend_from_slice(
-                &objects::seal_record(&data_key, &context, &suite, plain).unwrap(),
+                &objects::seal_record(
+                    &SecretKey::from_bytes(config.extents[index].data.key),
+                    &context,
+                    &suite,
+                    plain,
+                )
+                .unwrap(),
             );
         }
         let body = InodeBody {
             id: root,
             kind: FILE,
             generation: 1,
-            data: Some(data),
             metadata: Default::default(),
             lease: None,
             deleted: false,
@@ -192,13 +197,12 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
             panic!()
         };
         let mut plaintext = Vec::new();
-        let data = read_body.data.as_ref().unwrap();
-        let reader_data_key = SecretKey::from_bytes(data.key);
         for piece in &config.extents {
+            let reader_data_key = SecretKey::from_bytes(piece.data.key);
             let len = piece.chunk_len;
             let context = cocryptfs::format::data_chunk::RecordContext {
                 filesystem_id: &fs,
-                data_id: &data.id,
+                data_id: &piece.data.id,
                 object_key: &name,
                 offset: piece.record_offset,
             };

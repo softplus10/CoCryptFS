@@ -75,10 +75,6 @@ fn main() {
         id: [2; 16],
         kind: FILE,
         generation: 1,
-        data: Some(DataContext {
-            id: [8; 16],
-            key: [9; 32],
-        }),
         metadata: Default::default(),
         lease: None,
         deleted: false,
@@ -91,7 +87,16 @@ fn main() {
                 .map(|i| {
                     let mut id = [4; 16];
                     id[..8].copy_from_slice(&i.to_le_bytes());
-                    ChunkSlice::whole(i * 8 * 1048576, 8 * 1048576, id, 0)
+                    ChunkSlice::whole(
+                        i * 8 * 1048576,
+                        8 * 1048576,
+                        id,
+                        0,
+                        DataContext {
+                            id: [8; 16],
+                            key: [9; 32],
+                        },
+                    )
                 })
                 .collect(),
         }),

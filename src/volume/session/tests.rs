@@ -5,6 +5,7 @@ mod garbage_collection;
 mod keys;
 mod offline_snapshots;
 mod packs;
+mod record_keys;
 mod scaling;
 mod slices;
 mod writeback;
@@ -168,10 +169,6 @@ impl Server {
                 id: [4; 16],
                 kind: FILE,
                 generation: 0,
-                data: Some(inode::DataContext {
-                    id: [8; 16],
-                    key: [9; 32],
-                }),
                 metadata: Default::default(),
                 lease: None,
                 deleted: false,

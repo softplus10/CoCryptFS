@@ -41,8 +41,6 @@ async fn clones_share_records_without_data_io_and_both_sides_write_independently
         let clone_id = cloned.body.id;
         assert_ne!(clone_id, id);
         assert_ne!(cloned.key.0, source.base.key.0);
-        assert_eq!(cloned.body.data, source.base.body.data);
-        assert_ne!(cloned.body.data.as_ref().unwrap().id, id);
         assert_eq!(cloned.body.generation, 0);
         assert!(cloned.body.mutations.is_empty());
         assert_eq!(cloned.body.nlink, 1);

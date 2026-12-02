@@ -1,9 +1,9 @@
-# UUID data packs (inode v10)
+# UUID data packs (inode v11)
 
 File data lives in immutable `packs/<uuid>` objects. The UUID is generated with a
 cryptographic RNG (UUID v4); it is stored in the encrypted inode's extent records.
 Inode and metadata-page object naming continues to use its existing keyed naming.
-There is no per-file data naming secret or allocation/index pair in inode v10.
+There is no per-file data naming secret or allocation/index pair in inode v11.
 
 ## Wire layout and references
 
@@ -20,14 +20,16 @@ inode B -> the same object UUID + a different record offset + its logical slice
 **Nonces are in each data record's header, not in the inode.** The authenticated
 inode supplies the cipher suite, physical record start and expected plaintext
 length. The encoded length is `nonce_size + plaintext_length + 16`. Each record
-uses a file data key and a fresh random nonce. The random data key and stable
-data ID live inside the encrypted inode body, independently of the inode key/ID.
+uses a fresh independent record key, data ID and nonce. The ID/key are stored in
+its encrypted extent metadata, including file-index leaves for large files.
+No inode-level shared writer key exists. New records always receive new keys,
+including writes by a source or clone after their common records were copied.
 AAD binds the filesystem, object key, data ID, physical record offset, suite,
 nonce and full plaintext length under the `CoCryptFS/pack-record\0` domain, schema 2.
 Logical clipping does not change the record or nonce; relocating/compacting a
 record requires re-encryption.
-Unrelated files use independent data contexts. Whole-file COW clones retain the
-same data context and record references, with private inode keys and index pages;
+Whole-file COW clones retain only their referenced immutable-record capabilities,
+with private inode keys and index pages;
 see [copy-on-write](copy-on-write.md). No wrapped key is added to pack records.
 
 ```rust
@@ -38,6 +40,7 @@ ChunkSlice {
     record_offset: u32,    // nonce header's byte offset in the pack
     chunk_offset: u32,     // source offset within the decrypted record
     chunk_len: u32,        // complete authenticated record plaintext length
+    data: DataContext,     // independent record ID + secret key
 }
 ChunkedContent { size: u64, extents: Vec<ChunkSlice> }
 ```
@@ -98,9 +101,9 @@ access; it is not safe to sweep while mounts are active.
 
 ## Compatibility and validation
 
-Inode envelopes and bodies are v10; file-index pages are v3. Header v4 and directory
+Inode envelopes and bodies are v11; file-index pages are v4. Header v4 and directory
 payloads are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
-File data uses the record AAD above. Inode v1–v9 volumes and schema-1 data records
+File data uses the record AAD above. Inode v1–v10 volumes and schema-1 data records
 are rejected, with no automatic migration, as permitted by the development format policy.
 
 Tests cover one pack for 32 disjoint patches, cross-inode sharing and range reads,

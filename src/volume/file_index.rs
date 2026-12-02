@@ -507,7 +507,7 @@ impl Volume {
                         end,
                         count,
                         id: *id,
-                        len: p.encode()?.len() as u32,
+                        len: p.encoded_len()? as u32,
                     },
                 )
             })
@@ -542,7 +542,7 @@ impl Volume {
                         end,
                         count,
                         id,
-                        len: p.encode()?.len() as u32,
+                        len: p.encoded_len()? as u32,
                     },
                 )?);
             }

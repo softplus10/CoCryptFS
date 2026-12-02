@@ -94,7 +94,7 @@ already opened file.
 
 ## Persisted metadata and permissions
 
-Inode format **v10** retains encrypted `Metadata` in the inode body:
+Inode format **v11** retains encrypted `Metadata` in the inode body:
 
 ```
 Metadata {
@@ -145,7 +145,7 @@ specified in [directory leases](directory-leases.md).
 ## Compatibility and validation
 
 Header v4, directory payload v1 and data chunks v2 are unchanged. Inode envelopes
-and bodies are v10 so older clients cannot silently ignore file-index state.
+and bodies are v11 so older clients cannot silently ignore file-index state.
 The prototype rejects earlier inode versions; no automatic migration is provided.
 Recreate disposable older test volumes. Opening validates the root inode before
 mounting so unsupported versions fail early.

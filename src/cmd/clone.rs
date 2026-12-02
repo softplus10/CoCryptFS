@@ -14,6 +14,12 @@ pub(super) struct Args {
     source: String,
     /// New file path within the same volume. Parent directories must exist.
     destination: String,
+    /// Repack visible contents into fresh records/keys for a future sharing grant.
+    #[arg(long, requires = "cache_dir")]
+    for_share: bool,
+    /// Private local staging directory, required by --for-share.
+    #[arg(long, requires = "for_share")]
+    cache_dir: Option<PathBuf>,
     #[command(flatten)]
     s3: S3Args,
     #[arg(long, default_value = "cocryptfs/")]
@@ -72,7 +78,20 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         .await?;
         let source = resolve(&volume, &source).await?;
         let parent = resolve(&volume, parents).await?;
-        volume.clone_file(source, parent, name).await?;
+        if args.for_share {
+            volume
+                .clone_file_for_share(
+                    source,
+                    parent,
+                    name,
+                    args.cache_dir
+                        .as_deref()
+                        .ok_or("--for-share requires --cache-dir")?,
+                )
+                .await?;
+        } else {
+            volume.clone_file(source, parent, name).await?;
+        }
         Ok::<_, ConnectionError>(())
     })?;
     println!("Cloned {} -> {}", args.source, args.destination);

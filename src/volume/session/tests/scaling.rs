@@ -105,7 +105,18 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
     body.content = InodeContent::Chunks(ChunkedContent {
         size: 128 * 5000,
         extents: (0..5000)
-            .map(|i| Piece::whole(i * 128, 128, object, (i * 168) as u32))
+            .map(|i| {
+                Piece::whole(
+                    i * 128,
+                    128,
+                    object,
+                    (i * 168) as u32,
+                    inode::DataContext {
+                        id: crypto::random_uuid().unwrap(),
+                        key: crypto::random_array().unwrap(),
+                    },
+                )
+            })
             .collect(),
     });
     body.mutations = (1..=5000)
@@ -118,16 +129,16 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
         .collect();
     let name = v.data_name(&object);
     let mut bytes = vec![];
-    for index in 0..5000 {
+    for (index, piece) in pieces(&body).iter().enumerate() {
         let context = crate::format::data_chunk::RecordContext {
             filesystem_id: &v.fs_id,
-            data_id: &loaded.body.data.as_ref().unwrap().id,
+            data_id: &piece.data.id,
             object_key: &name,
             offset: (index * 168) as u32,
         };
         bytes.extend_from_slice(
             &objects::seal_record(
-                &SecretKey::from_bytes(loaded.body.data.as_ref().unwrap().key),
+                &SecretKey::from_bytes(piece.data.key),
                 &context,
                 &loaded.suite,
                 &[(index % 251) as u8; 128],

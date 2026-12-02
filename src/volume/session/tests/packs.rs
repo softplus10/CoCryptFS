@@ -75,12 +75,15 @@ async fn concurrent_inodes_share_a_pack_and_each_reads_only_its_own_authenticate
         server.state.pack_get_bytes.load(Ordering::SeqCst) - before,
         96 * 1024 + 40
     );
-    // Even a forged inode reference cannot decrypt the other inode's record.
+    // The physical address alone is not a capability: retain A's key while
+    // pointing at B's record. Copying B's secret context would grant access.
     let mut forged = a.base.clone();
     let InodeContent::Chunks(content) = &mut forged.body.content else {
         panic!()
     };
+    let data = content.extents[0].data.clone();
     content.extents[0] = pb;
+    content.extents[0].data = data;
     let mut forged = v.file(forged, &server.cache).unwrap();
     assert!(forged.read(0, 1).await.is_err());
 }

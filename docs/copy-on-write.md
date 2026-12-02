@@ -24,31 +24,59 @@ copy the committed metadata tree separately and reuse the same data records.
 
 ## Keys and record identity
 
-Inode v10 regular-file bodies contain `data: Some(DataContext { id, key })`.
-Directories and symlinks contain `None`. The data ID is a nonzero random UUID;
-the key is an independent random 32-byte secret. Both live inside the encrypted
-inode body. The data key is not separately wrapped there and is never stored in
-pack records. In-memory contexts redact keys in Debug and zeroize on drop.
+Inode v11 extents contain `data: DataContext { id, key }` for each immutable
+record. Its key is an independent random 32-byte secret and its ID is a random
+UUID. These fields live in the encrypted inode body or file-index leaf, never
+in the pack record. There is no inode-wide data key. In-memory contexts redact
+keys in Debug and zeroize on drop.
 
-Each clone receives a fresh inode ID and inode key. It copies the source's
-data context and extent references. The data-record key derives from the data
-key via HKDF label `CoCryptFS/v1/data-record`; metadata pages retain the inode-key
-derived `CoCryptFS/v1/data-chunk` key. Record AAD schema 2 binds the stable data ID,
-filesystem ID, actual pack object key, record offset, suite, nonce and plaintext
-length. It excludes the inode ID, logical file offset and generation. Thus a
-clone can authenticate the original ciphertext with its independent inode identity.
+Each clone receives a fresh inode ID and metadata key. It copies the referenced
+record capabilities and extents. Record encryption keys derive via HKDF label
+`CoCryptFS/v1/data-record`; metadata pages retain inode-key-derived keys. Record
+AAD schema 2 binds the record data ID, filesystem ID, actual pack key, physical
+offset, suite, nonce and length, independently of inode identity/logical slices.
 
-Subsequent writes on either file use that retained data context, fresh nonces,
-and new immutable records. Updating either file's extents, size, metadata or
-mutation history affects only that file's inode. A clone starts at generation
-zero with empty history and link count one; uid/gid/mode/atime/mtime are copied,
-and creation/ctime are set to the clone time. Hard links to the source are unaffected.
-Inline files copy their small contents into the new encrypted inode body;
-sparse holes remain holes.
+Every new record written by either file receives a fresh key/ID. A recipient
+knowing all of a clone's old record keys therefore cannot decrypt future source
+records, even if it obtains their ciphertext and descriptors. Reusing an existing
+immutable record retains its key; this does not encrypt any new plaintext under it.
+A clone starts at generation zero with empty history/link count one; metadata is
+copied with new creation/ctime. Inline contents are resealed under the new inode
+key; sparse holes remain holes.
+
+## Preparing a sharing copy
+
+A normal administrative COW clone is not an exact-range sharing boundary: a
+slice's key opens the complete historical record, which can include overwritten
+or truncated bytes outside that slice. A future grant builder must use the
+preparation path rather than handing out such source capabilities directly:
+
+```sh
+cocryptfs clone documents/source.bin documents/share.bin --for-share \
+  --cache-dir /private/share-cache --prefix test/ --password-file /private/password
+```
+
+`Volume::clone_file_for_share` reads the captured committed logical file, merging
+its current slices/patches, and writes all visible allocated ranges into fresh
+records/keys. No source record key or mutation history is stored in the result.
+Contiguous visible ranges are coalesced; holes remain implicit, so a huge sparse
+file does not require copying zeroes. Only current inline bytes are resealed for
+small files. In contrast to the normal COW clone, this path performs data reads
+and re-encryption/uploads. It requires a private staging directory and uses bounded
+buffers/commit barriers while building an unlinked destination inode.
+
+The original file is not rewritten. A changed source ETag observed through final
+validation aborts publication; failed builds leave unreachable objects for offline
+GC. The captured committed version is the sharing boundary, not another mount's
+uncommitted buffers: fsync those first. Conflicting application writes still obey
+the existing CAS/merge contract. Completion only attaches the independent copy;
+it does not serialize a grant, distribute an inode key/S3 permissions, or revoke
+an already delivered capability. Future source writes already use independent
+record keys, so no source-wide key rotation at sharing time is necessary.
 
 ## Publication and concurrency
 
-The operation loads one committed source version and authenticates its metadata.
+A normal COW clone loads one committed source version and authenticates its metadata.
 If concurrent source updates retire index pages during loading, the normal bounded
 missing-page refresh retries against a newer source version. Once metadata is
 loaded, later source changes do not alter the copy. Uncommitted writes in another
@@ -74,11 +102,14 @@ last reachable reference disappears. Deleting or overwriting the source cannot
 reclaim records still referenced by a clone. Dead records inside live packs
 remain until a future compactor is implemented.
 
-Inode envelopes/bodies are v10, record AAD uses schema 2. Header v4, directory
-payloads, metadata chunk v2 and file-index page v3 stay unchanged. Inode v1–v9
-volumes are rejected; no in-place migration is provided.
+Inode envelopes/bodies are v11 and file-index pages are v4. Record AAD retains
+schema 2; header v4, directory payloads and metadata chunk v2 are unchanged.
+Inode v1–v10 volumes are rejected; no in-place migration is provided.
 
 Loopback tests cover both cipher suites, zero data I/O during clone, overlapping
 independent writes, truncate/re-extension, inline/empty/sparse files, clone chains,
 reopening a volume, private indexes after source page retirement, failed and
 competing publications, and offline GC through the last clone reference.
+Security tests additionally give a simulated recipient old clone capabilities
+and future source record descriptors/ciphertext, verify decryption fails for both
+suites, and verify sharing preparation excludes overwritten source bytes/keys.

@@ -1,8 +1,8 @@
 # File extent and last-writer indexes
 
-Inode v10 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
+Inode v11 uses `Indexed(FileRoot)` (enum tag 2), Inline (tag 0) and flat
 slice extents (tag 1). Header v4, directory payloads and metadata chunk v2 are unchanged.
-Inode v1–v9 and file-index page v2 are rejected. This is a development format;
+Inode v1–v10 and file-index page v1–v3 are rejected. This is a development format;
 backward compatibility is not required. Existing test volumes must be recreated
 or exported with their old client before upgrading.
 
@@ -21,14 +21,14 @@ Root { child:Child, height:u8 }
 Child { first:u64, end:u64, count:u64, id:[u8;16], len:u32 }
 Page = Leaf(Vec<Record>) | Branch(Vec<Child>)
 Record { start:u64, end:u64, value:Value }
-Value = Extent { object:[u8;16], record_offset:u32, chunk_offset:u32, chunk_len:u32 } | Version(u64)
+Value = Extent { object:[u8;16], record_offset:u32, chunk_offset:u32, chunk_len:u32, data:DataContext } | Version(u64)
 ```
 
 Each tree has at most 1,000,000 records, fanout 128, height at most six, and
 64 KiB plaintext pages. These are format/resource bounds, not verified workload
 scale. `start..end` ranges and child spans are ordered and nonoverlapping;
 child counts and bounds must match the authenticated page. Pages use an
-`COCFSFPG` v3 frame. Leaf and branch tags are 0/1; extent and version tags are 0/1.
+`COCFSFPG` v4 frame. Leaf and branch tags are 0/1; extent and version tags are 0/1.
 Pages are encrypted with the inode's chunk key/profile and compact chunk v2
 framing. Names use a key derived from the inode key with HKDF label
 `CoCryptFS/v1/file-index-name`, the HMAC-SHA256 chunk naming domain, a fresh allocation

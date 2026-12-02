@@ -103,6 +103,32 @@ mod tests {
         .unwrap();
         assert!(matches!(cli.command, Command::Clone(_)));
         assert!(Cli::try_parse_from(["cocryptfs", "clone", "source", "--bucket", "b"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "cocryptfs",
+                "clone",
+                "source",
+                "copy",
+                "--bucket",
+                "b",
+                "--for-share"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "cocryptfs",
+                "clone",
+                "source",
+                "copy",
+                "--bucket",
+                "b",
+                "--for-share",
+                "--cache-dir",
+                "/cache"
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

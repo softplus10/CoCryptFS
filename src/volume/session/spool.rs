@@ -166,7 +166,7 @@ impl SpoolStore {
                 let group = groups.entry((p.object, p.record_offset)).or_default();
                 if group
                     .first()
-                    .is_some_and(|q: &Piece| q.chunk_len != p.chunk_len)
+                    .is_some_and(|q: &Piece| q.chunk_len != p.chunk_len || q.data != p.data)
                 {
                     return Err(Error::Invalid);
                 }
@@ -190,7 +190,7 @@ impl SpoolStore {
             let chunk_len = piece.chunk_len;
             let name = volume.data_name(&piece.object);
             let record_offset = piece.record_offset;
-            let data = base.body.data.clone().ok_or(Error::Invalid)?;
+            let data = piece.data.clone();
             let suite = base.suite.clone();
             let task_volume = volume.clone();
             tasks.spawn(async move {

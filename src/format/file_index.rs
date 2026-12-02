@@ -25,6 +25,7 @@ pub enum Value {
         record_offset: u32,
         chunk_offset: u32,
         chunk_len: u32,
+        data: super::inode::DataContext,
     },
     Version(u64),
 }
@@ -42,19 +43,21 @@ impl Record {
                 .ok_or(FormatError::Invalid("extent range"))?,
         )
         .map_err(|_| FormatError::TooLarge)?;
-        let piece = match self.value {
+        let piece = match &self.value {
             Value::Extent {
                 object,
                 record_offset,
                 chunk_offset,
                 chunk_len,
+                data,
             } => super::inode::ChunkSlice {
                 offset: self.start,
                 len,
-                object,
-                record_offset,
-                chunk_offset,
-                chunk_len,
+                object: *object,
+                record_offset: *record_offset,
+                chunk_offset: *chunk_offset,
+                chunk_len: *chunk_len,
+                data: data.clone(),
             },
             Value::Version(_) => return Err(FormatError::Invalid("extent record type")),
         };
@@ -67,6 +70,7 @@ impl Record {
             record_offset: piece.record_offset,
             chunk_offset: piece.chunk_offset,
             chunk_len: piece.chunk_len,
+            data: piece.data.clone(),
         };
         Self {
             start: piece.offset,
@@ -208,10 +212,13 @@ impl Page {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        codec::frame(b"COCFSFPG", 3, MAX_INLINE_SIZE, self)
+        codec::frame(b"COCFSFPG", 4, MAX_INLINE_SIZE, self)
+    }
+    pub(crate) fn encoded_len(&self) -> Result<usize> {
+        Ok(zeroize::Zeroizing::new(self.encode()?).len())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let p: Self = codec::unframe(b"COCFSFPG", 3, MAX_INLINE_SIZE, bytes)?;
+        let p: Self = codec::unframe(b"COCFSFPG", 4, MAX_INLINE_SIZE, bytes)?;
         p.validate()?;
         Ok(p)
     }
