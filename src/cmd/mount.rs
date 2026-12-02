@@ -57,6 +57,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         s3_requests,
         max_cached_inodes,
     } = args;
+    cocryptfs::volume::Volume::validate_writer_sizes(args.chunk_size, args.pack_size)?;
     if threads == 0 || threads > 64 {
         return Err("threads must be 1..64".into());
     }
@@ -82,6 +83,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         &password_input::read(args.password_file.as_deref(), "Volume password: ", false)?,
         slot.map(|id| *id.as_bytes()),
         args.chunk_size,
+        args.pack_size,
         args.parallelism,
     ))?;
     volume

@@ -77,9 +77,16 @@ async fn offline_gc_reports_sweeps_and_preserves_live_data() {
     use cocryptfs::volume::GcOptions;
     let c = connection();
     let prefix = prefix();
-    let volume = Volume::format(c.clone(), prefix.clone(), b"gc integration", 128 * 1024, 4)
-        .await
-        .unwrap();
+    let volume = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"gc integration",
+        128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
     let loaded = volume
         .create(volume.root, "live", inode::FILE)
         .await
@@ -133,18 +140,40 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     let c = connection();
     let prefix = prefix();
     let password = b"integration password";
-    let volume = Volume::format(c.clone(), prefix.clone(), password, 128 * 1024, 4)
-        .await
-        .unwrap();
+    let volume = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        password,
+        128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
     assert!(
-        Volume::format(c.clone(), prefix.clone(), password, 128 * 1024, 4)
-            .await
-            .is_err()
+        Volume::format(
+            c.clone(),
+            prefix.clone(),
+            password,
+            128 * 1024,
+            cocryptfs::volume::DEFAULT_PACK_SIZE,
+            4
+        )
+        .await
+        .is_err()
     );
     assert!(
-        Volume::open(c.clone(), prefix.clone(), b"wrong", None, 128 * 1024, 4)
-            .await
-            .is_err()
+        Volume::open(
+            c.clone(),
+            prefix.clone(),
+            b"wrong",
+            None,
+            128 * 1024,
+            cocryptfs::volume::DEFAULT_PACK_SIZE,
+            4
+        )
+        .await
+        .is_err()
     );
     let cache = std::env::temp_dir().join(format!("cocryptfs-test-{}", std::process::id()));
     let loaded = volume
@@ -158,9 +187,17 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
     file.commit().await.unwrap();
     drop(file);
     // New client uses a different write policy. Stored chunks remain variable-sized.
-    let other = Volume::open(c.clone(), prefix.clone(), password, None, 256 * 1024, 4)
-        .await
-        .unwrap();
+    let other = Volume::open(
+        c.clone(),
+        prefix.clone(),
+        password,
+        None,
+        256 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
     let mut reader = other.file(other.load(id).await.unwrap(), &cache).unwrap();
     assert_eq!(reader.read(0, plain.len()).await.unwrap(), plain);
     reader.write(140_000, b"changed").await.unwrap();
@@ -226,9 +263,16 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn partial_fsync_append_keeps_previously_committed_chunk_references() {
-    let volume = Volume::format(connection(), prefix(), b"append test", 8 * 1024 * 1024, 4)
-        .await
-        .unwrap();
+    let volume = Volume::format(
+        connection(),
+        prefix(),
+        b"append test",
+        8 * 1024 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
     let cache = std::env::temp_dir().join(format!("cocryptfs-append-{}", std::process::id()));
     let loaded = volume
         .create(volume.root, "append", inode::FILE)
@@ -270,15 +314,38 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
     let c = connection();
     let prefix = prefix();
     let password = b"merge test";
-    let first = Volume::format(c.clone(), prefix.clone(), password, 128 * 1024, 4)
-        .await
-        .unwrap();
-    let second = Volume::open(c.clone(), prefix.clone(), password, None, 128 * 1024, 4)
-        .await
-        .unwrap();
-    let third = Volume::open(c, prefix, password, None, 128 * 1024, 4)
-        .await
-        .unwrap();
+    let first = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        password,
+        128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
+    let second = Volume::open(
+        c.clone(),
+        prefix.clone(),
+        password,
+        None,
+        128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
+    let third = Volume::open(
+        c,
+        prefix,
+        password,
+        None,
+        128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
     let cache = std::env::temp_dir().join(format!("cocryptfs-merge-{}", std::process::id()));
     let loaded = first
         .create(first.root, "shared", inode::FILE)
@@ -324,22 +391,38 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
 async fn directory_lease_excludes_other_clients_until_release() {
     let c = connection();
     let prefix = prefix();
-    let a = Volume::format(c.clone(), prefix.clone(), b"lease test", 128 * 1024, 4)
-        .await
-        .unwrap();
+    let a = Volume::format(
+        c.clone(),
+        prefix.clone(),
+        b"lease test",
+        128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
     let b = Volume::open(
         c.clone(),
         prefix.clone(),
         b"lease test",
         None,
         128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
         4,
     )
     .await
     .unwrap();
-    let other = Volume::open(c, prefix, b"lease test", None, 128 * 1024, 4)
-        .await
-        .unwrap();
+    let other = Volume::open(
+        c,
+        prefix,
+        b"lease test",
+        None,
+        128 * 1024,
+        cocryptfs::volume::DEFAULT_PACK_SIZE,
+        4,
+    )
+    .await
+    .unwrap();
     let (left, right) = tokio::join!(
         a.acquire_directory_lease(a.root),
         b.acquire_directory_lease(b.root)

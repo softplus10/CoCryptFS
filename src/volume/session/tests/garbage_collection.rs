@@ -10,6 +10,7 @@ async fn volume(server: &Server) -> Arc<Volume> {
         "unit/".into(),
         b"gc test",
         128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
         2,
     )
     .await
@@ -297,6 +298,7 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
         "unit/".into(),
         b"shared GC",
         1024 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
         2,
     )
     .await

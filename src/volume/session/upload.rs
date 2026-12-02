@@ -93,7 +93,7 @@ impl UploadPipeline {
         while self.in_flight.len() >= volume.parallelism {
             if volume
                 .packs
-                .joining(bytes, records, volume.chunk_size)
+                .joining(bytes, records, volume.pack_size)
                 .is_some_and(|id| self.observed.contains(&id))
             {
                 break;

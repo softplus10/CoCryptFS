@@ -63,7 +63,11 @@ Contiguous visible ranges are coalesced; holes remain implicit, so a huge sparse
 file does not require copying zeroes. Only current inline bytes are resealed for
 small files. In contrast to the normal COW clone, this path performs data reads
 and re-encryption/uploads. It requires a private staging directory and uses bounded
-buffers/commit barriers while building an unlinked destination inode.
+buffers/commit barriers while building an unlinked destination inode. A barrier
+runs after `pack_size` copied bytes (at most 64 MiB plus one record if the sizes
+do not divide evenly), and once at the end. Completed target spool ranges are
+evicted before the next batch. This bounds staged plaintext without publishing
+a new inode version for every record.
 
 The original file is not rewritten. A changed source ETag observed through final
 validation aborts publication; failed builds leave unreachable objects for offline

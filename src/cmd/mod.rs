@@ -91,6 +91,43 @@ mod tests {
     }
 
     #[test]
+    fn format_and_mount_accept_independent_pack_sizes() {
+        for command in ["format", "mount"] {
+            let mut args = vec!["cocryptfs", command, "--bucket", "b"];
+            if command == "mount" {
+                args.extend(["/mnt", "--cache-dir", "/cache"]);
+            }
+            assert!(Cli::try_parse_from(&args).is_ok());
+            args.extend(["--chunk-size", "131072", "--pack-size", "524288"]);
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        let cli = Cli::try_parse_from(["cocryptfs", "format", "--bucket", "b"]).unwrap();
+        let Command::Format(args) = cli.command else {
+            panic!()
+        };
+        assert_eq!(args.pack_size, cocryptfs::volume::DEFAULT_PACK_SIZE);
+
+        let cli = Cli::try_parse_from([
+            "cocryptfs",
+            "format",
+            "--bucket",
+            "b",
+            "--chunk-size",
+            "131072",
+            "--pack-size",
+            "65536",
+            "--create-bucket",
+        ])
+        .unwrap();
+        let Command::Format(args) = cli.command else {
+            panic!()
+        };
+        // Reject before prompting for a password or creating/accessing a bucket.
+        let error = format::run(args).unwrap_err();
+        assert!(error.to_string().contains("must be at least record size"));
+    }
+
+    #[test]
     fn clone_requires_source_and_destination_in_one_volume() {
         let cli = Cli::try_parse_from([
             "cocryptfs",

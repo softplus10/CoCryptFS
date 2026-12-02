@@ -226,9 +226,16 @@ async fn password_change_only_updates_header_and_existing_mount_can_keep_writing
     let server = Server::new();
     let connection = Connection::test_client(&server.endpoint);
     let prefix = "password/";
-    let v = Volume::format(connection.clone(), prefix.into(), b"old", 128 * 1024, 2)
-        .await
-        .unwrap();
+    let v = Volume::format(
+        connection.clone(),
+        prefix.into(),
+        b"old",
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
     let loaded = v.create(v.root, "file", inode::FILE).await.unwrap();
     let mut file = v.file(loaded, &server.cache).unwrap();
     file.write(0, &vec![7; 128 * 1024]).await.unwrap();
@@ -259,14 +266,23 @@ async fn password_change_only_updates_header_and_existing_mount_can_keep_writing
             b"old",
             None,
             128 * 1024,
+            crate::volume::DEFAULT_PACK_SIZE,
             2
         )
         .await
         .is_err()
     );
-    let reopened = Volume::open(connection, prefix.into(), b"new", None, 128 * 1024, 2)
-        .await
-        .unwrap();
+    let reopened = Volume::open(
+        connection,
+        prefix.into(),
+        b"new",
+        None,
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
     assert_eq!(reopened.fs_id, v.fs_id);
     assert_eq!(reopened.root, v.root);
     file.write(0, b"after").await.unwrap();
@@ -285,9 +301,16 @@ async fn competing_password_changes_have_one_winner_and_never_overwrite_it() {
     let server = Server::new();
     let connection = Connection::test_client(&server.endpoint);
     let prefix = "password-race/";
-    Volume::format(connection.clone(), prefix.into(), b"old", 128 * 1024, 2)
-        .await
-        .unwrap();
+    Volume::format(
+        connection.clone(),
+        prefix.into(),
+        b"old",
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
     let (a, b) = tokio::join!(
         Volume::change_key(connection.clone(), prefix, None, b"old", b"one"),
         Volume::change_key(connection.clone(), prefix, None, b"old", b"two")
@@ -304,13 +327,22 @@ async fn competing_password_changes_have_one_winner_and_never_overwrite_it() {
         winner,
         None,
         128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
         2,
     )
     .await
     .unwrap();
     assert!(
-        Volume::open(connection, prefix.into(), loser, None, 128 * 1024, 2)
-            .await
-            .is_err()
+        Volume::open(
+            connection,
+            prefix.into(),
+            loser,
+            None,
+            128 * 1024,
+            crate::volume::DEFAULT_PACK_SIZE,
+            2
+        )
+        .await
+        .is_err()
     );
 }

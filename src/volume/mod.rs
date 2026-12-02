@@ -103,6 +103,8 @@ impl From<tokio::task::JoinError> for Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 pub(super) const CAS_ATTEMPTS: u32 = 16;
+/// Mount-local plaintext target per S3 data pack; not stored in the volume.
+pub const DEFAULT_PACK_SIZE: usize = 64 * 1024 * 1024;
 
 pub(super) async fn cas_backoff(attempt: u32) {
     tokio::time::sleep(std::time::Duration::from_millis(
@@ -157,6 +159,7 @@ pub struct Volume {
     names: NamingConfig,
     suite: Algorithm,
     pub chunk_size: usize,
+    pub pack_size: usize,
     pub parallelism: usize,
     pub resources: Arc<resources::Resources>,
     packs: packs::PackWriter,
@@ -213,12 +216,34 @@ impl Volume {
             .change_key(slot, old_password, new_password)
             .await
     }
-    fn validate_policy(prefix: &str, chunk_size: usize, parallelism: usize) -> Result<()> {
+    pub fn validate_writer_sizes(chunk_size: usize, pack_size: usize) -> Result<()> {
+        if !(inode::MAX_INLINE_SIZE..=crate::format::data_chunk::MAX_CHUNK_PLAINTEXT)
+            .contains(&chunk_size)
+        {
+            return Err(Error::Invalid);
+        }
+        if pack_size < chunk_size {
+            return Err(Error::Other(
+                "pack size (--pack-size) must be at least record size (--chunk-size)".into(),
+            ));
+        }
+        if pack_size > crate::format::data_chunk::MAX_CHUNK_PLAINTEXT {
+            return Err(Error::Other(
+                "pack size (--pack-size) must not exceed 64 MiB plaintext".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn validate_policy(
+        prefix: &str,
+        chunk_size: usize,
+        pack_size: usize,
+        parallelism: usize,
+    ) -> Result<()> {
+        Self::validate_writer_sizes(chunk_size, pack_size)?;
         if prefix.is_empty()
             || !prefix.ends_with('/')
             || prefix.len() > 800
-            || !(inode::MAX_INLINE_SIZE..=crate::format::data_chunk::MAX_CHUNK_PLAINTEXT)
-                .contains(&chunk_size)
             || !(1..=32).contains(&parallelism)
         {
             return Err(Error::Invalid);
@@ -230,6 +255,7 @@ impl Volume {
         prefix: String,
         password: &[u8],
         chunk_size: usize,
+        pack_size: usize,
         parallelism: usize,
     ) -> Result<Arc<Self>> {
         Self::format_with_metadata(
@@ -237,6 +263,7 @@ impl Volume {
             prefix,
             password,
             chunk_size,
+            pack_size,
             parallelism,
             crate::format::metadata::Metadata::new(0, 0, 0o755),
         )
@@ -247,11 +274,12 @@ impl Volume {
         prefix: String,
         password: &[u8],
         chunk_size: usize,
+        pack_size: usize,
         parallelism: usize,
         metadata: crate::format::metadata::Metadata,
     ) -> Result<Arc<Self>> {
         let store = store.into();
-        Self::validate_policy(&prefix, chunk_size, parallelism)?;
+        Self::validate_policy(&prefix, chunk_size, pack_size, parallelism)?;
         if store
             .get(&format!("{prefix}header"), crate::format::header::MAX_SIZE)
             .await?
@@ -277,6 +305,7 @@ impl Volume {
             names: unlocked.config.naming.clone(),
             suite,
             chunk_size,
+            pack_size,
             parallelism,
             resources: Arc::new(resources::Resources::default()),
             packs: packs::PackWriter::default(),
@@ -302,10 +331,11 @@ impl Volume {
         password: &[u8],
         slot: Option<[u8; 16]>,
         chunk_size: usize,
+        pack_size: usize,
         parallelism: usize,
     ) -> Result<Arc<Self>> {
         let store = store.into();
-        Self::validate_policy(&prefix, chunk_size, parallelism)?;
+        Self::validate_policy(&prefix, chunk_size, pack_size, parallelism)?;
         let stored = store
             .get(&format!("{prefix}header"), crate::format::header::MAX_SIZE)
             .await?
@@ -317,21 +347,25 @@ impl Volume {
             password,
             slot,
             chunk_size,
+            pack_size,
             parallelism,
             header,
         )
         .await
     }
+    // The open policy plus a header already fetched by the caller.
+    #[allow(clippy::too_many_arguments)]
     async fn open_header(
         store: Arc<dyn ObjectStore>,
         prefix: String,
         password: &[u8],
         slot: Option<[u8; 16]>,
         chunk_size: usize,
+        pack_size: usize,
         parallelism: usize,
         header: Header,
     ) -> Result<Arc<Self>> {
-        Self::validate_policy(&prefix, chunk_size, parallelism)?;
+        Self::validate_policy(&prefix, chunk_size, pack_size, parallelism)?;
         let id = keys::select_slot(&header, slot)?;
         let unlocked = objects::unlock_header(&header, password, &id)?;
         let volume = Arc::new(Self {
@@ -344,6 +378,7 @@ impl Volume {
             names: unlocked.config.naming.clone(),
             suite: header.protected.algorithm,
             chunk_size,
+            pack_size,
             parallelism,
             resources: Arc::new(resources::Resources::default()),
             packs: packs::PackWriter::default(),

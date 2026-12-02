@@ -45,7 +45,7 @@ pub(super) fn select_slot(header: &Header, slot: Option<[u8; 16]>) -> Result<[u8
 impl HeaderSession {
     pub async fn open(store: impl Into<Arc<dyn ObjectStore>>, prefix: &str) -> Result<Self> {
         let store = store.into();
-        Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
+        Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, super::DEFAULT_PACK_SIZE, 1)?;
         let name = format!("{prefix}header");
         let stored = store.get(&name, MAX_SIZE).await?.ok_or(Error::Missing)?;
         Ok(Self {
@@ -139,7 +139,7 @@ impl HeaderSession {
         options: RestoreOptions,
     ) -> Result<()> {
         let store = store.into();
-        Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, 1)?;
+        Volume::validate_policy(prefix, inode::MAX_INLINE_SIZE, super::DEFAULT_PACK_SIZE, 1)?;
         let header = Header::decode(&bytes)?;
         if header.filesystem_id != options.expected_filesystem_id {
             return Err(Error::Other(
@@ -169,6 +169,7 @@ impl HeaderSession {
             password,
             options.slot,
             inode::MAX_INLINE_SIZE,
+            crate::volume::DEFAULT_PACK_SIZE,
             1,
             header,
         )

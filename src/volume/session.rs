@@ -76,7 +76,7 @@ impl FileSession {
             .resize((count as u64).checked_mul(128).ok_or(Error::TooLarge)?)
     }
 
-    fn evict_clean_spool(&mut self) -> Result<()> {
+    pub(super) fn evict_clean_spool(&mut self) -> Result<()> {
         if self.edits.changed {
             return Ok(());
         }

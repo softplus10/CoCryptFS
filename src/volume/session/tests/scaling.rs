@@ -12,6 +12,7 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
         "unit/".into(),
         b"inherit test",
         128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
         2,
         crate::format::metadata::Metadata::new(10, 42, 0o2775),
     )
@@ -93,6 +94,7 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
         "unit/".into(),
         b"index test",
         128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
         2,
     )
     .await

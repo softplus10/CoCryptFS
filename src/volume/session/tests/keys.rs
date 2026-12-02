@@ -6,9 +6,16 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
     let server = Server::new();
     let connection = Connection::test_client(&server.endpoint);
     let prefix = "keys/";
-    let v = Volume::format(connection.clone(), prefix.into(), b"first", 128 * 1024, 2)
-        .await
-        .unwrap();
+    let v = Volume::format(
+        connection.clone(),
+        prefix.into(),
+        b"first",
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
     let loaded = v.create(v.root, "file", inode::FILE).await.unwrap();
     let mut working = v.file(loaded, &server.cache).unwrap();
     working.write(0, b"data").await.unwrap();
@@ -28,6 +35,7 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
             b"second",
             None,
             128 * 1024,
+            crate::volume::DEFAULT_PACK_SIZE,
             2
         )
         .await
@@ -40,6 +48,7 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
             password,
             Some(id),
             128 * 1024,
+            crate::volume::DEFAULT_PACK_SIZE,
             2,
         )
         .await
@@ -81,9 +90,17 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
             }
         }
     }
-    let reopened = Volume::open(connection, prefix.into(), b"new", None, 128 * 1024, 2)
-        .await
-        .unwrap();
+    let reopened = Volume::open(
+        connection,
+        prefix.into(),
+        b"new",
+        None,
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
     working.write(0, b"live").await.unwrap();
     working.commit().await.unwrap();
     let mut reader = reopened
@@ -99,9 +116,16 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
 async fn concurrent_header_edits_never_rebase_or_overwrite_a_winner() {
     let server = Server::new();
     let c = Connection::test_client(&server.endpoint);
-    Volume::format(c.clone(), "race/".into(), b"one", 128 * 1024, 2)
-        .await
-        .unwrap();
+    Volume::format(
+        c.clone(),
+        "race/".into(),
+        b"one",
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
     let mut a = HeaderSession::open(c.clone(), "race/").await.unwrap();
     let mut b = HeaderSession::open(c.clone(), "race/").await.unwrap();
     let second = a.add_key(None, b"one", b"two").await.unwrap();
@@ -125,9 +149,16 @@ async fn concurrent_header_edits_never_rebase_or_overwrite_a_winner() {
 async fn restore_validates_identity_authentication_prefix_and_exact_destination_etag() {
     let server = Server::new();
     let c = Connection::test_client(&server.endpoint);
-    let v = Volume::format(c.clone(), "restore/".into(), b"old", 128 * 1024, 2)
-        .await
-        .unwrap();
+    let v = Volume::format(
+        c.clone(),
+        "restore/".into(),
+        b"old",
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
     let mut h = HeaderSession::open(c.clone(), "restore/").await.unwrap();
     let backup = h.bytes().to_vec();
     let initial_etag = h.etag().to_owned();
@@ -210,7 +241,15 @@ async fn restore_validates_identity_authentication_prefix_and_exact_destination_
     )
     .await
     .unwrap();
-    Volume::open(c, "restore/".into(), b"old", None, 128 * 1024, 2)
-        .await
-        .unwrap();
+    Volume::open(
+        c,
+        "restore/".into(),
+        b"old",
+        None,
+        128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
+        2,
+    )
+    .await
+    .unwrap();
 }

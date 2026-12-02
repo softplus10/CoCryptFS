@@ -56,6 +56,10 @@ impl Volume {
         let mut output = self.file(output, cache_dir)?;
         output.resize(size)?;
         let _buffer_memory = self.resources.work_memory(self.chunk_size as u64 + 4096)?;
+        // Commit one pack's worth of copied bytes (at most 64 MiB, plus one
+        // record when sizes do not divide evenly), rather than every record.
+        let commit_threshold = self.pack_size as u64;
+        let mut staged_bytes = 0;
         for &(start, end) in ranges.iter() {
             let mut offset = start;
             while offset < end {
@@ -65,9 +69,14 @@ impl Volume {
                     return Err(Error::Conflict);
                 }
                 output.write(offset, &bytes).await?;
-                // The inode is not yet linked. Barriers bound staged plaintext
-                // and permit clean-spool eviction for arbitrarily large copies.
-                output.commit().await?;
+                staged_bytes += count as u64;
+                if staged_bytes >= commit_threshold {
+                    output.commit().await?;
+                    // Copied ranges are never read again. Release the clean
+                    // target spool before accepting the next dirty batch.
+                    output.evict_clean_spool()?;
+                    staged_bytes = 0;
+                }
                 offset += count as u64;
             }
         }

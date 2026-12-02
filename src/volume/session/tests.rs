@@ -37,6 +37,7 @@ struct State {
     block: Mutex<bool>,
     block_inode: Mutex<bool>,
     inode_started: AtomicUsize,
+    inode_puts: AtomicUsize,
     gate: Condvar,
     deny_chunks: AtomicBool,
     deny_inode: AtomicBool,
@@ -80,6 +81,7 @@ impl Server {
             block: Mutex::new(false),
             block_inode: Mutex::new(false),
             inode_started: AtomicUsize::new(0),
+            inode_puts: AtomicUsize::new(0),
             gate: Condvar::new(),
             deny_chunks: AtomicBool::new(false),
             deny_inode: AtomicBool::new(false),
@@ -147,6 +149,13 @@ impl Server {
         self.file_with_chunk_size(128 * 1024).await
     }
     async fn file_with_chunk_size(&self, chunk_size: usize) -> (Arc<Volume>, FileSession) {
+        self.file_with_sizes(chunk_size, chunk_size).await
+    }
+    async fn file_with_sizes(
+        &self,
+        chunk_size: usize,
+        pack_size: usize,
+    ) -> (Arc<Volume>, FileSession) {
         let volume = Arc::new(Volume {
             fs_id: [1; 16],
             root: [2; 16],
@@ -160,6 +169,7 @@ impl Server {
             },
             suite: encryption::algorithm(1).unwrap(),
             chunk_size,
+            pack_size,
             parallelism: 2,
             resources: Arc::new(super::super::resources::Resources::default()),
             packs: super::super::packs::PackWriter::default(),
@@ -361,6 +371,9 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     }
                     if key.contains("/packs/") {
                         s.pack_puts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if body.starts_with(b"COCFSINO") {
+                        s.inode_puts.fetch_add(1, Ordering::SeqCst);
                     }
                     objects.insert(key.clone(), (body, etag.clone()));
                     if !is_inode {

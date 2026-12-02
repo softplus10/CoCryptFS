@@ -30,9 +30,12 @@ pub(super) struct VolumeArgs {
     /// Password file; omit for hidden terminal input. A trailing LF/CRLF is removed.
     #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
     pub(super) password_file: Option<PathBuf>,
-    /// Writer policy, not a persisted per-file maximum.
+    /// Plaintext bytes per independently authenticated/readable data record.
     #[arg(long, default_value_t=8*1024*1024)]
     pub(super) chunk_size: usize,
+    /// Plaintext target per S3 data pack, between chunk-size and 64 MiB.
+    #[arg(long, default_value_t = cocryptfs::volume::DEFAULT_PACK_SIZE)]
+    pub(super) pack_size: usize,
     #[arg(long, default_value_t = 8)]
     pub(super) parallelism: usize,
     /// Test/development setup only: explicitly create a missing bucket at format.

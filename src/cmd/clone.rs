@@ -73,6 +73,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             &password,
             args.slot.map(|id| *id.as_bytes()),
             8 * 1024 * 1024,
+            cocryptfs::volume::DEFAULT_PACK_SIZE,
             8,
         )
         .await?;

@@ -154,6 +154,7 @@ impl Volume {
             names: self.names.clone(),
             suite: self.suite.clone(),
             chunk_size: self.chunk_size,
+            pack_size: self.pack_size,
             parallelism: self.parallelism,
             resources: self.resources.clone(),
             packs: super::packs::PackWriter::default(),

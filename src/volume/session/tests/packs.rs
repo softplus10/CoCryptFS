@@ -165,3 +165,66 @@ async fn failed_shared_upload_is_reported_to_all_inodes_and_retry_preserves_loca
         pieces(&b.base.body)[0].object
     );
 }
+
+#[tokio::test]
+async fn larger_pack_combines_full_records_and_holds_reservations_through_upload() {
+    let server = Server::new();
+    let chunk_size = 128 * 1024;
+    let pack_size = 4 * chunk_size;
+    let (v, mut file) = server.file_with_sizes(chunk_size, pack_size).await;
+    let memory_before = v.resources.usage().0;
+    *server.state.block.lock().unwrap() = true;
+    let expected: Vec<_> = (0..pack_size).map(|i| (i / chunk_size) as u8).collect();
+    file.write(0, &expected).await.unwrap();
+    wait_for(|| server.state.started.load(Ordering::SeqCst) == 1).await;
+    // All four record reservations cover snapshots, temporary encryption and
+    // the assembled pack, and must survive until the blocked PUT finishes.
+    assert!(v.resources.usage().0 >= memory_before + 3 * pack_size as u64);
+    assert!(matches!(
+        v.resources.work_memory(512 * 1024 * 1024),
+        Err(Error::NoMemory)
+    ));
+    server.release();
+    file.commit().await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 1);
+    let refs = pieces(&file.base.body);
+    assert_eq!(refs.len(), 4);
+    for (i, p) in refs.iter().enumerate() {
+        assert_eq!(p.chunk_len as usize, chunk_size);
+        assert_eq!(p.object, refs[0].object);
+        assert_eq!(p.record_offset as usize, i * (chunk_size + 40));
+    }
+    assert!(v.resources.usage().0 < memory_before + pack_size as u64);
+    let mut reader = v
+        .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, expected.len()).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn invalid_pack_sizes_are_rejected_before_storage_access() {
+    let server = Server::new();
+    for (pack_size, message) in [
+        (64 * 1024, "must be at least record size"),
+        (
+            crate::volume::DEFAULT_PACK_SIZE + 1,
+            "must not exceed 64 MiB",
+        ),
+    ] {
+        let result = Volume::format(
+            Connection::test_client(&server.endpoint),
+            "unit/".into(),
+            b"password",
+            128 * 1024,
+            pack_size,
+            2,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("invalid pack size accepted")
+        };
+        assert!(error.to_string().contains(message));
+    }
+    assert_eq!(server.state.get_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(server.state.serial.load(Ordering::SeqCst), 0);
+}

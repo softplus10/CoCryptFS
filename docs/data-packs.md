@@ -58,14 +58,19 @@ plaintext-range decryption.
 
 A volume-local pack writer combines disjoint dirty ranges from a session into a
 single submission. Concurrent submissions from other inodes can join the same
-pending pack. Packs are bounded by the configured chunk plaintext target (8 MiB
-by default) and 1,024 records. Encoded sizes additionally include nonce/tag overhead;
+pending pack. `--chunk-size` bounds each independently authenticated/readable
+record (8 MiB by default). `--pack-size` is the plaintext target per S3 PUT
+(64 MiB by default), between chunk size and 64 MiB. Packs also hold at most
+1,024 records. Encoded sizes additionally include nonce/tag overhead;
 the format safety bound is 64 MiB plaintext plus 1,024 maximum-sized record headers.
 Larger submissions split into packs. Full packs upload immediately; a partial pack
 has a bounded 1 ms coalescing window, so fsync never waits for it to fill.
+The target is an upper bound: the timer may upload a smaller pack. Both sizes
+are local writer policies; neither changes the on-disk format.
 
 Memory for snapshots, encryption and pack assembly is reserved before accepting
-snapshots into the writer and remains charged through upload. Session parallelism
+snapshots into the writer and remains charged through upload. Larger packs
+retain the sum of their per-record reservations, including assembly space. Session parallelism
 bounds outstanding pack receipts. Existing full append records can upload before
 fsync; overwrite ranges remain locally mutable until their commit barrier.
 

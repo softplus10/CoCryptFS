@@ -6,6 +6,7 @@ use super::{
 };
 
 pub(super) fn run(args: VolumeArgs) -> Result<(), ConnectionError> {
+    cocryptfs::volume::Volume::validate_writer_sizes(args.chunk_size, args.pack_size)?;
     let runtime = tokio::runtime::Runtime::new()?;
     let password =
         password_input::read(args.password_file.as_deref(), "New volume password: ", true)?;
@@ -19,6 +20,7 @@ pub(super) fn run(args: VolumeArgs) -> Result<(), ConnectionError> {
             args.prefix,
             &password,
             args.chunk_size,
+            args.pack_size,
             args.parallelism,
             // POSIX effective IDs; no remote identity mapping.
             cocryptfs::format::metadata::Metadata::new(

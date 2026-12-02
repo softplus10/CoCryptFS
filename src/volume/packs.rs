@@ -57,8 +57,10 @@ impl PackWriter {
         let bytes: usize = snapshots.iter().map(|s| s.bytes.len()).sum();
         if snapshots.is_empty()
             || snapshots.len() > MAX_PACK_RECORDS
-            || bytes > volume.chunk_size
-            || snapshots.iter().any(|s| s.bytes.is_empty())
+            || bytes > volume.pack_size
+            || snapshots
+                .iter()
+                .any(|s| s.bytes.is_empty() || s.bytes.len() > volume.chunk_size)
         {
             return Err(Error::Invalid);
         }
@@ -78,7 +80,7 @@ impl PackWriter {
         let mut pending = self.pending.lock().unwrap();
         let previous = if pending
             .as_ref()
-            .is_some_and(|p| !Self::fits(p, bytes, snapshots.len(), volume.chunk_size))
+            .is_some_and(|p| !Self::fits(p, bytes, snapshots.len(), volume.pack_size))
         {
             pending.take()
         } else {
@@ -108,7 +110,7 @@ impl PackWriter {
         let receipt = pack.status.subscribe();
         let id = pack.id;
         let full =
-            pack.plaintext_bytes == volume.chunk_size || pack.records.len() == MAX_PACK_RECORDS;
+            pack.plaintext_bytes == volume.pack_size || pack.records.len() == MAX_PACK_RECORDS;
         let sealed = if full { pending.take() } else { None };
         drop(pending);
         for pack in previous.into_iter().chain(sealed) {

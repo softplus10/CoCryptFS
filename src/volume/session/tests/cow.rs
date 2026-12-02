@@ -7,6 +7,7 @@ async fn volume(server: &Server, suite: u16) -> Arc<Volume> {
         "unit/".into(),
         b"cow test",
         128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
         2,
     )
     .await
@@ -80,6 +81,7 @@ async fn clones_share_records_without_data_io_and_both_sides_write_independently
             b"cow test",
             None,
             128 * 1024,
+            crate::volume::DEFAULT_PACK_SIZE,
             2,
         )
         .await

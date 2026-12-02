@@ -7,6 +7,7 @@ async fn volume(server: &Server, suite: u16) -> Arc<Volume> {
         "unit/".into(),
         b"record keys",
         128 * 1024,
+        crate::volume::DEFAULT_PACK_SIZE,
         2,
     )
     .await
@@ -206,4 +207,35 @@ async fn share_copy_rejects_source_changes_and_never_publishes_partial_results()
         .await
         .unwrap();
     assert!(report.deleted_objects > 0);
+}
+
+#[tokio::test]
+async fn multi_chunk_share_copy_batches_inode_publications_and_preserves_bytes() {
+    let server = Server::new();
+    let mut v = volume(&server, 1).await;
+    Arc::get_mut(&mut v).unwrap().pack_size = 4 * v.chunk_size;
+    let loaded = v.create(v.root, "source", FILE).await.unwrap();
+    let id = loaded.body.id;
+    let mut source = v.file(loaded, &server.cache).unwrap();
+    let bytes: Vec<_> = (0..10 * v.chunk_size).map(|i| (i % 251) as u8).collect();
+    source.write(0, &bytes).await.unwrap();
+    source.commit().await.unwrap();
+    let etag = source.base.etag.clone();
+    let before = server.state.inode_puts.load(Ordering::SeqCst);
+    let copy = v
+        .clone_file_for_share(id, v.root, "share", &server.cache)
+        .await
+        .unwrap();
+    // Initial inode + three data commits (4+4+2 records) + history reset +
+    // directory attachment. Committing every record would require 13 PUTs.
+    assert_eq!(server.state.inode_puts.load(Ordering::SeqCst) - before, 6);
+    assert_eq!(copy.body.generation, 0);
+    assert!(copy.body.mutations.is_empty());
+    assert_eq!(v.load(id).await.unwrap().etag, etag);
+    assert_eq!(
+        v.lookup(v.root, "share").await.unwrap().unwrap().id,
+        copy.body.id
+    );
+    let mut reader = v.file(copy, &server.cache).unwrap();
+    assert_eq!(reader.read(0, bytes.len()).await.unwrap(), bytes);
 }
