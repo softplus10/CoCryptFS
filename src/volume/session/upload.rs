@@ -78,14 +78,26 @@ impl UploadPipeline {
             self.receive(r);
         }
     }
-    pub async fn drain(&mut self) {
+    fn flush_pending(&self, volume: &Arc<Volume>) {
+        if let Some(id) = volume.packs.joining(0, 0, volume.pack_size)
+            && self.observed.contains(&id)
+        {
+            volume.packs.flush(volume, Some(id));
+        }
+    }
+    pub async fn drain(&mut self, volume: &Arc<Volume>) {
+        if !self.in_flight.is_empty() {
+            // Let concurrently polled commit barriers submit their records too.
+            tokio::task::yield_now().await;
+            self.flush_pending(volume);
+        }
         while let Some(r) = self.in_flight.join_next().await {
             self.receive(r);
         }
     }
     pub async fn wait_for_slot(
         &mut self,
-        volume: &Volume,
+        volume: &Arc<Volume>,
         bytes: usize,
         records: usize,
     ) -> Result<()> {
@@ -98,6 +110,7 @@ impl UploadPipeline {
             {
                 break;
             }
+            self.flush_pending(volume);
             let result = self.in_flight.join_next().await.ok_or(Error::Invalid)?;
             self.receive(result);
         }

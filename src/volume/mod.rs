@@ -104,7 +104,7 @@ impl From<tokio::task::JoinError> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 pub(super) const CAS_ATTEMPTS: u32 = 16;
 /// Mount-local plaintext target per S3 data pack; not stored in the volume.
-pub const DEFAULT_PACK_SIZE: usize = 64 * 1024 * 1024;
+pub const DEFAULT_PACK_SIZE: usize = 32 * 1024 * 1024;
 
 pub(super) async fn cas_backoff(attempt: u32) {
     tokio::time::sleep(std::time::Duration::from_millis(

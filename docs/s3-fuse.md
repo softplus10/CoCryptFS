@@ -69,10 +69,12 @@ conflict, not silently overwritten. Old cached headers/master keys are not revok
 
 Writer policy: `--chunk-size` controls the AEAD/read record size, defaulting to
 8 MiB (64 KiB–64 MiB). `--pack-size` controls the plaintext target per S3 PUT,
-defaulting to 64 MiB; it must be at least chunk size and at most 64 MiB. Packs
-hold at most 1,024 records and partial packs flush after a 1 ms coalescing window,
-so the target does not guarantee full packs. Both flags are accepted by `format`
-and `mount`, and neither is persisted as a per-file maximum. Existing variable-size
+defaulting to 32 MiB; it must be at least chunk size and at most 64 MiB.
+Record sizes above 32 MiB require an explicit larger `--pack-size`. Packs
+hold at most 1,024 records. Partial packs stay open across writes and flush at
+commit/fsync or when upload slots or memory require progress. The target does
+not guarantee full packs; memory pressure waits for running uploads first.
+Both flags are accepted by `format` and `mount`, and neither is persisted as a per-file maximum. Existing variable-size
 records remain readable with a different writer policy. `--parallelism` defaults to 8 (1–32),
 bounding each file upload queue and download batch. `--threads` defaults to 8
 FUSE workers (1–64). The shared SDK client pools HTTP connections. Uploads use

@@ -207,7 +207,7 @@ async fn invalid_pack_sizes_are_rejected_before_storage_access() {
     for (pack_size, message) in [
         (64 * 1024, "must be at least record size"),
         (
-            crate::volume::DEFAULT_PACK_SIZE + 1,
+            crate::format::data_chunk::MAX_CHUNK_PLAINTEXT + 1,
             "must not exceed 64 MiB",
         ),
     ] {
@@ -227,4 +227,214 @@ async fn invalid_pack_sizes_are_rejected_before_storage_access() {
     }
     assert_eq!(server.state.get_requests.load(Ordering::SeqCst), 0);
     assert_eq!(server.state.serial.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paced_small_writes_fill_a_pack_before_upload() {
+    for pack_mib in [16, 32, 64] {
+        let server = Server::new();
+        let chunk_size = 8 * 1024 * 1024;
+        let pack_size = pack_mib * 1024 * 1024;
+        let (v, mut file) = server.file_with_sizes(chunk_size, pack_size).await;
+        let bytes = vec![73; 1024 * 1024];
+        let started = std::time::Instant::now();
+        let mut peak_memory = 0;
+        for i in 0..64 {
+            file.write(i * bytes.len() as u64, &bytes).await.unwrap();
+            peak_memory = peak_memory.max(v.resources.usage().0);
+            // Let the runtime run uploads between realistic FUSE-sized writes.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        file.commit().await.unwrap();
+        let puts = server.state.pack_puts.load(Ordering::SeqCst);
+        eprintln!(
+            "paced 64 MiB, pack {pack_mib} MiB: {puts} data PUTs, peak reserved {peak_memory} bytes, elapsed {:?}",
+            started.elapsed()
+        );
+        let refs = pieces(&file.base.body);
+        assert_eq!(refs.len(), 8);
+        assert!(refs.iter().all(|p| p.chunk_len as usize == chunk_size));
+        let mut reader = v
+            .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+            .unwrap();
+        for i in 0..64 {
+            assert_eq!(
+                reader
+                    .read(i * bytes.len() as u64, bytes.len())
+                    .await
+                    .unwrap(),
+                bytes
+            );
+        }
+        assert_eq!(puts, 64 / pack_mib);
+    }
+}
+
+#[tokio::test]
+async fn commit_flushes_a_partial_pack_without_waiting_for_more_writes() {
+    let server = Server::new();
+    let (v, mut file) = server.file_with_sizes(128 * 1024, 512 * 1024).await;
+    file.write(0, &vec![9; 128 * 1024]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 0);
+    tokio::time::timeout(Duration::from_secs(5), file.commit())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 1);
+    let mut reader = v
+        .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(
+        reader.read(0, 128 * 1024).await.unwrap(),
+        vec![9; 128 * 1024]
+    );
+}
+
+#[tokio::test]
+async fn a_full_upload_window_flushes_an_unjoinable_partial_pack_before_waiting() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    // Only two full records fit, leaving unused space in each pack.
+    let (v, mut file) = server.file_with_sizes(chunk, 2 * chunk + chunk / 2).await;
+    let id = file.base.body.id;
+    *server.state.block.lock().unwrap() = true;
+    let writer = tokio::spawn(async move {
+        file.write(0, &vec![3; 5 * chunk]).await.unwrap();
+        file
+    });
+    wait_for(|| server.state.started.load(Ordering::SeqCst) == 2).await;
+    assert!(!writer.is_finished());
+    assert_eq!(v.load(id).await.unwrap().body.size().unwrap(), 0);
+    server.release();
+    let mut file = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    file.commit().await.unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 3);
+    let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    assert_eq!(reader.read(0, 5 * chunk).await.unwrap(), vec![3; 5 * chunk]);
+}
+
+#[tokio::test]
+async fn memory_pressure_flushes_partial_packs_and_backpressures_writes() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (v, mut file) = server.file_with_sizes(chunk, 4 * chunk).await;
+    v.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 1152 * 1024,
+            spool_bytes: 4 * 1024 * 1024,
+        })
+        .unwrap();
+    file.write(0, &vec![1; chunk]).await.unwrap();
+    *server.state.block.lock().unwrap() = true;
+    let writer = tokio::spawn(async move {
+        for i in 1..8 {
+            file.write((i * chunk) as u64, &vec![1; chunk])
+                .await
+                .unwrap();
+        }
+        file.commit().await.unwrap();
+        file
+    });
+    wait_for(|| server.state.started.load(Ordering::SeqCst) == 1).await;
+    assert!(!writer.is_finished());
+    assert!(v.resources.usage().0 <= 1152 * 1024);
+    server.release();
+    let file = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(server.state.pack_puts.load(Ordering::SeqCst) > 1);
+    assert!(v.resources.usage().0 < chunk as u64);
+    let mut reader = v
+        .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, 8 * chunk).await.unwrap(), vec![1; 8 * chunk]);
+}
+
+#[tokio::test]
+async fn memory_waits_for_another_inode_and_keeps_its_upload_failure_separate() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (v, mut a) = server.file_with_sizes(chunk, 4 * chunk).await;
+    let mut b = v
+        .file(
+            v.create_inode([5; 16], FILE, Default::default())
+                .await
+                .unwrap(),
+            &server.cache,
+        )
+        .unwrap();
+    v.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 1024 * 1024,
+            spool_bytes: 4 * 1024 * 1024,
+        })
+        .unwrap();
+    a.write(0, &vec![1; chunk]).await.unwrap();
+    let object = a.uploads.staged_pieces().next().unwrap().object;
+    *server.state.deny_put_once.lock().unwrap() = Some((v.data_name(&object), 1));
+    let started = server.state.started.load(Ordering::SeqCst);
+    *server.state.block.lock().unwrap() = true;
+    let writer = tokio::spawn(async move {
+        b.write(0, &vec![2; chunk]).await.unwrap();
+        b.commit().await.unwrap();
+        b
+    });
+    wait_for(|| server.state.started.load(Ordering::SeqCst) == started + 1).await;
+    assert!(!writer.is_finished());
+    server.release();
+    let b = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(a.commit().await.is_err());
+    a.commit().await.unwrap();
+    for (file, byte) in [(a, 1), (b, 2)] {
+        let mut reader = v
+            .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+            .unwrap();
+        assert_eq!(reader.read(0, chunk).await.unwrap(), vec![byte; chunk]);
+    }
+}
+
+#[tokio::test]
+async fn memory_pressure_waits_for_running_upload_before_flushing_the_next_pack() {
+    let server = Server::new();
+    let chunk = 128 * 1024;
+    let (v, mut file) = server.file_with_sizes(chunk, 4 * chunk).await;
+    v.resources
+        .configure(crate::volume::resources::Limits {
+            memory_bytes: 3 * 1024 * 1024,
+            spool_bytes: 4 * 1024 * 1024,
+        })
+        .unwrap();
+    *server.state.block.lock().unwrap() = true;
+    let writer = tokio::spawn(async move {
+        for i in 0..8 {
+            file.write((i * chunk) as u64, &vec![4; chunk])
+                .await
+                .unwrap();
+        }
+        file.commit().await.unwrap();
+        file
+    });
+    wait_for(|| server.state.started.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!writer.is_finished());
+    // The second pack stays pending while the first upload can free room.
+    assert_eq!(server.state.started.load(Ordering::SeqCst), 1);
+    server.release();
+    let file = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 2);
+    let mut reader = v
+        .file(v.load(file.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, 8 * chunk).await.unwrap(), vec![4; 8 * chunk]);
 }

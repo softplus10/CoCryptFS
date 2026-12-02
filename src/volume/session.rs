@@ -331,10 +331,29 @@ impl FileSession {
         self.account_metadata(ranges.len())?;
         let mut snapshots = Vec::with_capacity(ranges.len());
         for &(offset, len) in ranges {
-            let memory = self
-                .volume
-                .resources
-                .work_memory(u64::from(len) * 3 + 256)?;
+            // Pending snapshots live until upload, so leave the normal 25%
+            // headroom available for metadata and commit/read working memory.
+            let memory = loop {
+                match self.volume.resources.memory(u64::from(len) * 3 + 256) {
+                    Ok(memory) => break memory,
+                    Err(Error::NoMemory) => {
+                        // Prefer a running upload: its completion may let this
+                        // pending pack fill instead of sending it out early.
+                        if !self.volume.packs.wait_for_upload().await {
+                            self.volume.packs.flush(&self.volume, None);
+                            if !self.volume.packs.wait_for_upload().await {
+                                // A completion may have raced with the scan.
+                                break self.volume.resources.memory(u64::from(len) * 3 + 256)?;
+                            }
+                        }
+                        self.uploads.poll();
+                        if self.uploads.has_error() {
+                            return Ok(());
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             let bytes = Zeroizing::new(self.read_once(offset, len as usize).await?);
             snapshots.push(super::packs::Snapshot {
                 offset,
@@ -448,7 +467,7 @@ impl FileSession {
     /// Retire cached bytes as a unit, preserving only explicit local changes.
     /// Drain uploads first so replacing the session cannot hide a latched error.
     async fn refresh(&mut self, missing_chunk: bool) -> Result<()> {
-        self.uploads.drain().await;
+        self.uploads.drain(&self.volume).await;
         let mut unavailable = None;
         for _ in 0..CAS_ATTEMPTS {
             let latest = self.volume.load(self.base.body.id).await?;
@@ -545,7 +564,7 @@ impl FileSession {
         {
             self.uploads.record_error(e);
         }
-        self.uploads.drain().await;
+        self.uploads.drain(&self.volume).await;
         if let Some(error) = self.uploads.take_error() {
             return Err(error);
         }

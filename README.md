@@ -15,8 +15,8 @@ Disjoint cross-client writes merge and cross-client append uses first-CAS-wins.
 Local handles share one inode working state/spool per mount; independent opens
 and hard links observe local writes and resize before fsync. File data uses shared
 UUID packs with independent encrypted records. `--chunk-size` sets the record/read
-unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 64 MiB).
-See [data packs](docs/data-packs.md) for packing limits and the 1 ms flush policy.
+unit (default 8 MiB); `--pack-size` sets the S3 PUT plaintext target (default 32 MiB).
+See [data packs](docs/data-packs.md) for packing limits and barrier/memory flush policy.
 Data reclamation requires offline GC. New clean opens validate the latest inode. Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics and
 online orphan/inode reclamation remain future work. Offline inspection and
 collection use [gc](docs/garbage-collection.md). See the [policy contract](docs/concurrency-and-metadata.md).

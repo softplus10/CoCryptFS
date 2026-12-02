@@ -35,6 +35,7 @@ struct Pack {
 #[derive(Default)]
 pub(super) struct PackWriter {
     pending: Mutex<Option<Pack>>,
+    uploading: Mutex<Vec<Receipt>>,
 }
 impl PackWriter {
     fn fits(pack: &Pack, bytes: usize, records: usize, target: usize) -> bool {
@@ -86,7 +87,6 @@ impl PackWriter {
         } else {
             None
         };
-        let created = pending.is_none();
         let pack = pending.get_or_insert_with(|| Pack {
             id: fresh_id,
             plaintext_bytes: 0,
@@ -108,35 +108,51 @@ impl PackWriter {
             });
         }
         let receipt = pack.status.subscribe();
-        let id = pack.id;
         let full =
             pack.plaintext_bytes == volume.pack_size || pack.records.len() == MAX_PACK_RECORDS;
         let sealed = if full { pending.take() } else { None };
-        drop(pending);
+        // Register uploads before releasing the pending lock so a memory
+        // waiter cannot miss a pack between sealing and registration.
         for pack in previous.into_iter().chain(sealed) {
             Self::upload(volume.clone(), pack);
         }
-        if created && !full {
-            let volume = volume.clone();
-            tokio::spawn(async move {
-                // Bound the coalescing delay; fsync never waits for a pack to fill.
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                let pack = {
-                    let mut pending = volume.packs.pending.lock().unwrap();
-                    if pending.as_ref().is_some_and(|p| p.id == id) {
-                        pending.take()
-                    } else {
-                        None
-                    }
-                };
-                if let Some(pack) = pack {
-                    Self::upload(volume, pack);
-                }
-            });
-        }
+        drop(pending);
         Ok((pieces, receipt))
     }
+    /// A barrier closes only its own pending pack; memory pressure closes any
+    /// pending pack. The ID check avoids flushing a newer pack after a race.
+    pub fn flush(&self, volume: &Arc<Volume>, expected: Option<[u8; 16]>) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending
+            .as_ref()
+            .is_some_and(|p| expected.is_none_or(|id| p.id == id))
+        {
+            Self::upload(volume.clone(), pending.take().unwrap());
+        }
+    }
+
+    /// Wait only for memory that an active upload can release. Other inodes'
+    /// failures stay with their receipts; their failure also releases memory.
+    pub async fn wait_for_upload(&self) -> bool {
+        let receipt = {
+            let mut uploading = self.uploading.lock().unwrap();
+            uploading.retain(|r| r.borrow().is_none());
+            uploading.first().cloned()
+        };
+        if let Some(receipt) = receipt {
+            let _ = completed(receipt).await;
+            true
+        } else {
+            false
+        }
+    }
+
     fn upload(volume: Arc<Volume>, pack: Pack) {
+        {
+            let mut uploading = volume.packs.uploading.lock().unwrap();
+            uploading.retain(|r| r.borrow().is_none());
+            uploading.push(pack.status.subscribe());
+        }
         tokio::spawn(async move {
             let status = pack.status.clone();
             let result = async {

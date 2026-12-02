@@ -10,8 +10,10 @@ Inode v11 stores ownership, permissions and timestamps.
 Ordinary successful `write()` means the bytes are accepted into the client's
 anonymous plaintext spool. It does not promise remote durability or publish a new
 inode version. New append data is sealed into immutable snapshots as complete
-writer-policy-sized chunks become available. Encryption and create-only S3 PUTs
-run in the background while subsequent writes proceed.
+writer-policy-sized records become available. Records accumulate across write
+calls in a pack. Full packs start encryption and create-only S3 PUTs in the
+background while subsequent writes proceed; barriers or resource pressure also
+flush partial packs.
 
 The per-file upload window is bounded by `--parallelism`; a full window applies
 backpressure before taking another chunk snapshot. Snapshot data is owned by the
@@ -22,7 +24,7 @@ references can remain orphaned if it was never committed. Existing-region overwr
 buffered until fsync; only changed bytes become new encrypted records, with
 unaffected slices preserved in the next inode. A volume-local writer packs dirty
 records together, including concurrent submissions from different inodes. See
-[UUID data packs](data-packs.md) for the coalescing window and per-record format.
+[UUID data packs](data-packs.md) for flush policy and per-record format.
 
 The spool retains accepted uncommitted bytes locally. Managed
 [resource budgets](resources-and-usage.md) bound resident spool ranges and buffers.

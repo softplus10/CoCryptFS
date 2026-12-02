@@ -60,19 +60,34 @@ A volume-local pack writer combines disjoint dirty ranges from a session into a
 single submission. Concurrent submissions from other inodes can join the same
 pending pack. `--chunk-size` bounds each independently authenticated/readable
 record (8 MiB by default). `--pack-size` is the plaintext target per S3 PUT
-(64 MiB by default), between chunk size and 64 MiB. Packs also hold at most
+(32 MiB by default), between chunk size and 64 MiB. Packs also hold at most
 1,024 records. Encoded sizes additionally include nonce/tag overhead;
 the format safety bound is 64 MiB plaintext plus 1,024 maximum-sized record headers.
-Larger submissions split into packs. Full packs upload immediately; a partial pack
-has a bounded 1 ms coalescing window, so fsync never waits for it to fill.
-The target is an upper bound: the timer may upload a smaller pack. Both sizes
-are local writer policies; neither changes the on-disk format.
+Larger writes split into records and packs. Full packs upload immediately.
+Partial packs remain open across write calls; there is no fixed flush timer.
+A commit/fsync barrier closes its pending pack before waiting for uploads, so
+fsync never waits for more writes to fill a pack. Concurrently polled barriers
+can still join the same pack. An upload window that cannot accept another pack
+also closes its pending pack before waiting for a slot.
+
+When snapshot memory runs short, the writer first waits for an existing upload
+to release its reservations. If no upload is running, it closes the pending pack
+and waits for that upload. A budget too small for a single snapshot still returns
+`NoMemory`; accepted local bytes remain available for an explicit retry. Thus the
+pack target is an upper bound: barriers, record limits and memory pressure can
+produce smaller packs. Both sizes are local writer policies; neither changes
+the on-disk format.
 
 Memory for snapshots, encryption and pack assembly is reserved before accepting
 snapshots into the writer and remains charged through upload. Larger packs
-retain the sum of their per-record reservations, including assembly space. Session parallelism
-bounds outstanding pack receipts. Existing full append records can upload before
-fsync; overwrite ranges remain locally mutable until their commit barrier.
+retain the sum of their per-record reservations, including assembly space.
+These long-lived reservations use the normal memory ceiling, leaving the existing
+25% work headroom for reads/commit work. For example, one full 64 MiB pack reserves
+about 192 MiB, versus 96 MiB at the 32 MiB default. The writer waits rather than
+assuming `parallelism` such packs fit. The smaller default starts uploads earlier
+and leaves room for more concurrent PUTs under the shared memory budget.
+Session parallelism bounds outstanding pack receipts. Existing full append
+records can upload before fsync; overwrite ranges remain locally mutable until their commit barrier.
 
 Publication has two dependent phases:
 
@@ -133,3 +148,6 @@ measures final-only and every-write fsync separately. The
 [R2 IOPS comparison](benchmarks/uuid-packs-r2-iops-2026-12-02.md) completed 24 measured
 profiles and a separate batched-patch/remount SHA-256 probe. R2 results were mixed
 under varying remote conditions; they do not establish a consistent performance gain.
+
+The [paced small-write regression](benchmarks/pack-flushing-loopback-2026-12-02.md)
+records the timer reproduction, 16/32/64 MiB comparison and default selection.

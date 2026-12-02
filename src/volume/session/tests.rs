@@ -988,7 +988,7 @@ async fn refresh_does_not_hide_a_background_upload_failure() {
     let mut local = volume.file(remote.base.clone(), &server.cache).unwrap();
     server.state.deny_chunks.store(true, Ordering::SeqCst);
     local.write(len as u64, &vec![8; 128 * 1024]).await.unwrap();
-    local.uploads.drain().await;
+    local.uploads.drain(&volume).await;
     assert!(local.uploads.has_error());
     server.state.deny_chunks.store(false, Ordering::SeqCst);
     remote.write((len - 6) as u64, b"remote").await.unwrap();
