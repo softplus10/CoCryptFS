@@ -5,6 +5,11 @@ inode and compact chunk formats to real S3 object operations. `mount_test` retai
 old read-only development scaffold. This is a filesystem prototype, not a full
 POSIX implementation or a production NAS.
 
+The separate [`clone SOURCE DESTINATION`](copy-on-write.md) command creates
+whole-file COW copies of committed data in the same volume. It uses private
+inode keys and index pages with shared immutable data records. FUSE reflink and
+range-copy operations are not implemented by this first clone command.
+
 ## Local MinIO setup
 
 The validation used MinIO's pinned upstream source tag because its old public
@@ -126,7 +131,8 @@ S3 request and inode-registry limits.
   unlink (including open files), rename/replacement, rmdir, hard links, symlinks,
   directory listing, explicit fsync, asynchronous close and remount persistence.
 - Small files inline in inodes, larger files stored as independently encrypted
-  immutable chunks. Separate derived keys for inode bodies and chunk data.
+  records in immutable shared [UUID packs](data-packs.md). Separate derived keys
+  for inode bodies and data.
 - Read/private/shared memory mappings and msync; see the
   [mapping contract](memory-mapping.md). S3 mounts require a Linux kernel
   advertising FUSE `DIRECT_IO_ALLOW_MMAP`.
@@ -134,8 +140,8 @@ S3 request and inode-registry limits.
   Handles in one mount share an inode working state/spool, so local writes,
   truncate and metadata changes are visible across separate opens and hard links
   before fsync. Different mounts retain independent states. A chunk 404 reloads
-  the latest inode, preserving nonconflicting local changes; old snapshots are not
-  protected from post-commit chunk deletion. Cached and inline bytes can remain old.
+  the latest inode, preserving nonconflicting local changes. Data packs remain
+  stored until exclusive offline GC; cached, inline and retained snapshot bytes can remain old.
   Opens validate clean local states and join dirty states without losing local data.
   Attribute/entry TTL is zero except for one-second READDIRPLUS and directory
   lookup/getattr replies.
@@ -200,11 +206,11 @@ append, polling and DAC rules. `--inode-poll-seconds` defaults to five seconds;
 Rename, rmdir, hard links and symlinks are supported as described in
 [directory leases](directory-leases.md). ACLs, xattrs, application locks and
 fallocate are unsupported. No cross-directory atomic transaction is promised.
-Successful inode commits delete chunks excluded from their exact CAS predecessor.
-Deletion failure or interruption can leak objects without failing the commit.
-Post-commit cleanup requires S3 DeleteObject permission; denied deletes are
-logged and leave the retired objects in storage.
-Unlinked inodes and never-committed uploads remain in S3 until
+Successful inode commits retain data packs, which may be shared by other inodes.
+Excluded private metadata pages can be deleted after the exact predecessor CAS.
+That metadata cleanup requires S3 DeleteObject permission; failures are logged
+without failing an already successful commit.
+Unreferenced data packs, unlinked inodes and never-committed uploads remain in S3 until
 [offline collection](garbage-collection.md); no online/automatic sweep exists.
 Link counts are not a reclamation authority after partial failures.
 Sparse holes create no data objects. Large files use the [extent/version trees](file-index.md);

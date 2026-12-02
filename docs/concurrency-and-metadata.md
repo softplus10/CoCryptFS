@@ -67,8 +67,9 @@ Different mounts keep independent working states and coordinate committed
 changes through inode CAS. Cached bytes in one client can remain old until a
 refresh. The low-level Volume::file API still constructs an explicit independent
 working session; the FUSE adapter supplies per-mount sharing.
-Superseded chunks are deleted after inode CAS; open handles do not prevent
-deletion. See the [writeback contract](writeback.md#retired-chunks-and-stale-sessions).
+Data packs remain stored until exclusive offline GC finds no reachable inode
+reference. Replaced private metadata pages may be retired after inode CAS.
+See the [writeback contract](writeback.md#retired-chunks-and-stale-sessions).
 
 A latest-inode cache pins IDs while handles are open. Every five seconds by
 default, bounded background HEAD requests check their ETags; changed inodes are
@@ -93,7 +94,7 @@ already opened file.
 
 ## Persisted metadata and permissions
 
-Inode format **v8** retains encrypted `Metadata` in the inode body:
+Inode format **v10** retains encrypted `Metadata` in the inode body:
 
 ```
 Metadata {
@@ -138,13 +139,13 @@ mapping, identity service, per-user key isolation or server-side numeric DAC.
 ACLs, xattrs, application file locks, fallocate, fixed-capacity statfs reporting,
 rollback protection and online orphan/inode reclamation are unsupported. An
 [offline collector](garbage-collection.md) inspects and sweeps unreachable objects. Superseded
-committed chunks are reclaimed after CAS. Namespace operations are
+committed data packs are reclaimed by exclusive volume-wide offline GC. Namespace operations are
 specified in [directory leases](directory-leases.md).
 
 ## Compatibility and validation
 
 Header v4, directory payload v1 and data chunks v2 are unchanged. Inode envelopes
-and bodies are v8 so older clients cannot silently ignore file-index state.
+and bodies are v10 so older clients cannot silently ignore file-index state.
 The prototype rejects earlier inode versions; no automatic migration is provided.
 Recreate disposable older test volumes. Opening validates the root inode before
 mounting so unsupported versions fail early.

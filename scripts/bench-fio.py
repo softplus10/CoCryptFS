@@ -33,6 +33,8 @@ def main():
                         help='mount budget for multi-job tests (filesystem default: 512 MiB)')
     parser.add_argument('--timeout', type=int, default=1800)
     parser.add_argument('--skip-stream', action='store_true')
+    parser.add_argument('--random-only', action='store_true',
+                        help='run only 4 KiB random read/write profiles and their seed writes')
     parser.add_argument('--continue-on-error', action='store_true',
                         help='record failed profiles and continue on a fresh mount')
     args = parser.parse_args()
@@ -197,7 +199,7 @@ def main():
 
     try:
         subprocess.run([binary, 'format', *common], check=True, timeout=180)
-        if not args.skip_stream:
+        if not args.skip_stream and not args.random_only:
             fresh()
             block = os.urandom(1048576)
             digest = hashlib.sha256()
@@ -234,13 +236,14 @@ def main():
                     save()
                     print('DONE ' + json.dumps(result['results'][-1]), flush=True)
         for workers in jobs:
-            fresh()
-            sequential = f'seq-final-{workers}'
-            if fio(sequential, workers, sequential, 'write', args.seq_mib, '1M', final_sync=True):
-                reads(workers, sequential, args.seq_mib, 'read', '1M')
-            fresh()
-            fio(f'seq-every-{workers}', workers, f'seq-every-{workers}',
-                'write', args.seq_mib, '1M', every_sync=True, final_sync=True)
+            if not args.random_only:
+                fresh()
+                sequential = f'seq-final-{workers}'
+                if fio(sequential, workers, sequential, 'write', args.seq_mib, '1M', final_sync=True):
+                    reads(workers, sequential, args.seq_mib, 'read', '1M')
+                fresh()
+                fio(f'seq-every-{workers}', workers, f'seq-every-{workers}',
+                    'write', args.seq_mib, '1M', every_sync=True, final_sync=True)
             for policy in ['final', 'every']:
                 fresh()
                 pattern = f'random-{policy}-{workers}'

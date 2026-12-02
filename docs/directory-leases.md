@@ -4,8 +4,8 @@ FUSE rename, rmdir, regular-file hard links, symlink and readlink are implemente
 Inline and indexed directories share the same lease protocol. Tree path copies
 are staged before a single directory CAS; see [directory indexes](directory-index.md).
 There is no operation ID, transaction journal, recovery worker or automatic
-roll-forward / rollback of interrupted namespace operations. Orphan/inode
-reclamation remains separate work; file commits delete excluded chunks.
+roll-forward / rollback of interrupted namespace operations. Orphan/inode and
+unreferenced data-pack reclamation require exclusive [offline GC](garbage-collection.md).
 
 ## Lease state
 
@@ -80,8 +80,8 @@ Directory publication and a file's nlink update are separate S3 writes. A crash
 or failed request between them can leave an inaccurate count. Counts are for
 filesystem reporting, not a GC safety authority. Decrements saturate at zero so
 manually unlinking residual names is still possible after a partial operation.
-Namespace operations do not physically delete objects. File data commits delete
-excluded chunks; open handles reload the inode if a referenced chunk is missing.
+Namespace operations and file data commits do not physically delete data packs.
+Old open snapshots can read retained packs; new clean opens validate the inode.
 
 Symlinks store their raw nonempty target bytes inline in an encrypted inode
 (kind 3), bounded to 4096 bytes without NUL. The kernel resolves relative and

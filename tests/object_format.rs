@@ -2,24 +2,19 @@ use cocryptfs::{
     crypto::encryption,
     format::{
         data_chunk::DataChunkObject,
-        header::{Algorithm, Extension, FormatError, NamingConfig, SealedRegion},
+        header::{Algorithm, Extension, FormatError, SealedRegion},
         inode::*,
     },
 };
-fn naming() -> NamingConfig {
-    NamingConfig {
-        algorithm: Algorithm {
-            id: 1,
-            parameters: vec![],
-        },
-        key: [7; 32],
-    }
-}
 fn body() -> InodeBody {
     InodeBody {
         id: [2; 16],
         kind: FILE,
         generation: 7,
+        data: Some(DataContext {
+            id: [8; 16],
+            key: [9; 32],
+        }),
         metadata: Default::default(),
         lease: None,
         deleted: false,
@@ -32,11 +27,10 @@ fn body() -> InodeBody {
 }
 fn chunks() -> ChunkedContent {
     ChunkedContent {
-        naming: naming(),
         size: 11,
         extents: vec![
             ChunkSlice::whole(0, 5, [3; 16], 0),
-            ChunkSlice::whole(5, 6, [3; 16], 1),
+            ChunkSlice::whole(5, 6, [3; 16], 45),
         ],
     }
 }
@@ -140,7 +134,7 @@ fn slice_bounds_and_reference_limits_are_checked_on_decode_too() {
     c.size = 10;
     invalid.push(c);
     let mut c = chunks();
-    c.extents[1].index = 0;
+    c.extents[1].record_offset = 0;
     invalid.push(c); // contradictory object lengths
     let mut c = chunks();
     c.extents[1].offset = u64::MAX;
@@ -177,7 +171,6 @@ fn inline_limit_kind_extensions_and_debug_redaction() {
     b.extensions[0].required = true;
     assert!(b.encode().is_err());
     assert!(!format!("{:?}", body()).contains("104, 101"));
-    assert!(format!("{:?}", chunks()).contains("REDACTED"));
 }
 #[test]
 fn compact_chunk_wire_is_exact_and_borrowed() {
@@ -208,7 +201,7 @@ fn inode_aad_binds_filesystem_location_and_wrapped_key() {
 }
 
 #[test]
-fn v8_matches_independently_encoded_fixtures_and_rejects_v7() {
+fn v10_matches_independently_encoded_fixtures_and_rejects_old_versions() {
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace()
             .map(|v| u8::from_str_radix(v, 16).unwrap())
@@ -216,11 +209,11 @@ fn v8_matches_independently_encoded_fixtures_and_rejects_v7() {
     }
     assert_eq!(
         body().encode().unwrap(),
-        hex(include_str!("fixtures/inode-inline-v8.hex"))
+        hex(include_str!("fixtures/inode-inline-v10.hex"))
     );
     assert_eq!(
         object().encode().unwrap(),
-        hex(include_str!("fixtures/inode-object-v8.hex"))
+        hex(include_str!("fixtures/inode-object-v10.hex"))
     );
     let b = InodeBody {
         content: InodeContent::Chunks(chunks()),
@@ -228,7 +221,7 @@ fn v8_matches_independently_encoded_fixtures_and_rejects_v7() {
     };
     assert_eq!(
         b.encode().unwrap(),
-        hex(include_str!("fixtures/inode-chunks-v8.hex"))
+        hex(include_str!("fixtures/inode-chunks-v10.hex"))
     );
     assert_eq!(
         InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v7.hex"))),
@@ -238,6 +231,43 @@ fn v8_matches_independently_encoded_fixtures_and_rejects_v7() {
         InodeObject::decode(&hex(include_str!("fixtures/inode-object-v7.hex"))),
         Err(FormatError::UnsupportedVersion(7))
     );
+    assert_eq!(
+        InodeBody::decode(&hex(include_str!("fixtures/inode-chunks-v8.hex"))),
+        Err(FormatError::UnsupportedVersion(8))
+    );
+    for old in [
+        include_str!("fixtures/inode-inline-v9.hex"),
+        include_str!("fixtures/inode-chunks-v9.hex"),
+    ] {
+        assert_eq!(
+            InodeBody::decode(&hex(old)),
+            Err(FormatError::UnsupportedVersion(9))
+        );
+    }
+    assert_eq!(
+        InodeObject::decode(&hex(include_str!("fixtures/inode-object-v9.hex"))),
+        Err(FormatError::UnsupportedVersion(9))
+    );
+}
+
+#[test]
+fn file_data_context_is_required_authenticated_and_redacts_its_key() {
+    let mut b = body();
+    b.data = None;
+    assert!(b.encode().is_err());
+    assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
+    b = body();
+    b.data.as_mut().unwrap().id = [0; 16];
+    assert!(b.encode().is_err());
+    assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
+    b = body();
+    b.kind = DIRECTORY;
+    assert!(b.encode().is_err());
+    b.data = None;
+    assert!(b.encode().is_ok());
+    let debug = format!("{:?}", body());
+    assert!(debug.contains("[REDACTED]"));
+    assert!(!debug.contains("9, 9, 9"));
 }
 
 #[test]
@@ -256,7 +286,7 @@ fn previous_inode_version_is_rejected_and_lengths_need_no_file_maximum() {
         Err(FormatError::UnsupportedVersion(2))
     );
     let mut content = chunks();
-    content.extents = vec![ChunkSlice::whole(0, 8 * 1024 * 1024, [3; 16], u64::MAX)];
+    content.extents = vec![ChunkSlice::whole(0, 8 * 1024 * 1024, [3; 16], 0)];
     content.size = 8 * 1024 * 1024;
     let b = InodeBody {
         content: InodeContent::Chunks(content),
@@ -311,6 +341,7 @@ fn lease_is_directory_only_and_previous_inode_schema_is_rejected() {
     });
     assert!(b.encode().is_err());
     b.kind = DIRECTORY;
+    b.data = None;
     assert_eq!(InodeBody::decode(&b.encode().unwrap()).unwrap(), b);
     b.lease.as_mut().unwrap().owner = [0; 16];
     assert!(b.encode().is_err());

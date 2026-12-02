@@ -2,6 +2,7 @@
 mod add_key;
 mod args;
 mod change_key;
+mod clone;
 mod format;
 mod gc;
 mod header_backup;
@@ -12,6 +13,7 @@ mod mount_test;
 mod password_input;
 mod remove_key;
 mod s3;
+mod snapshot;
 
 use clap::{Parser, Subcommand};
 use cocryptfs::storage::s3::ConnectionError;
@@ -28,6 +30,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage offline, read-only metadata snapshots of this volume.
+    Snapshot(snapshot::Args),
+    /// COW-clone a committed regular file into a new path in the same volume.
+    Clone(clone::Args),
     /// Mount the read-only development filesystem in the foreground.
     #[command(name = "mount_test")]
     MountTest(mount_test::Args),
@@ -58,6 +64,8 @@ enum Command {
 
 pub(crate) fn run() -> Result<(), ConnectionError> {
     match Cli::parse().command {
+        Command::Snapshot(args) => snapshot::run(args),
+        Command::Clone(args) => clone::run(args),
         Command::MountTest(args) => mount_test::run(args),
         Command::Format(args) => format::run(args),
         Command::ChangeKey(args) => change_key::run(args),
@@ -80,6 +88,55 @@ mod tests {
     #[test]
     fn command_definitions_are_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn clone_requires_source_and_destination_in_one_volume() {
+        let cli = Cli::try_parse_from([
+            "cocryptfs",
+            "clone",
+            "dir/source",
+            "dir/copy",
+            "--bucket",
+            "b",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Clone(_)));
+        assert!(Cli::try_parse_from(["cocryptfs", "clone", "source", "--bucket", "b"]).is_err());
+    }
+
+    #[test]
+    fn snapshot_mutations_require_explicit_offline_and_read_commands_do_not() {
+        for operation in [
+            vec!["create", "saved"],
+            vec!["delete", "saved"],
+            vec!["restore", "saved", "copy"],
+        ] {
+            let args: Vec<_> = ["cocryptfs", "snapshot", "--bucket", "b"]
+                .into_iter()
+                .chain(operation)
+                .collect();
+            let error = Cli::try_parse_from(&args)
+                .err()
+                .expect("must require offline assertion");
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+            assert!(error.to_string().contains("--offline"));
+            assert!(Cli::try_parse_from(args.into_iter().chain(["--offline"])).is_ok());
+        }
+        for operation in [
+            vec!["list"],
+            vec!["ls", "saved"],
+            vec!["cat", "saved", "file", "--cache-dir", "/cache"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["cocryptfs", "snapshot", "--bucket", "b"]
+                        .into_iter()
+                        .chain(operation)
+                )
+                .is_ok()
+            );
+        }
     }
 
     #[test]

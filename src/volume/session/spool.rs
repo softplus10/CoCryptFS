@@ -123,11 +123,11 @@ impl SpoolStore {
         if needed.is_empty() {
             return Ok(());
         }
-        let (naming, all, _index_memory) = match &base.body.content {
-            InodeContent::Chunks(c) => (c.naming.clone(), pieces(&base.body), vec![]),
+        let (all, _index_memory) = match &base.body.content {
+            InodeContent::Chunks(_) => (pieces(&base.body), vec![]),
             InodeContent::Indexed(root) if root.size > inode::MAX_INLINE_SIZE as u64 => {
                 let (pieces, memory) = volume.indexed_read_pieces(base, start, end).await?;
-                (root.naming.clone(), pieces, memory)
+                (pieces, memory)
             }
             _ => return Ok(()),
         };
@@ -154,7 +154,7 @@ impl SpoolStore {
                 )]);
                 missing.subtract(&self.cached);
                 if !missing.is_empty() {
-                    wanted.insert((p.allocation, p.index));
+                    wanted.insert((p.object, p.record_offset));
                 }
             }
         }
@@ -162,8 +162,8 @@ impl SpoolStore {
         // their logical positions. Never overwrite dirty or already cached bytes.
         let mut groups: BTreeMap<_, Vec<Piece>> = BTreeMap::new();
         for p in all {
-            if wanted.contains(&(p.allocation, p.index)) && p.offset < self.visible_size {
-                let group = groups.entry((p.allocation, p.index)).or_default();
+            if wanted.contains(&(p.object, p.record_offset)) && p.offset < self.visible_size {
+                let group = groups.entry((p.object, p.record_offset)).or_default();
                 if group
                     .first()
                     .is_some_and(|q: &Piece| q.chunk_len != p.chunk_len)
@@ -188,8 +188,9 @@ impl SpoolStore {
         for group in groups.into_values() {
             let piece = &group[0];
             let chunk_len = piece.chunk_len;
-            let name = volume.chunk_name(&naming, piece)?;
-            let key = base.key.clone();
+            let name = volume.data_name(&piece.object);
+            let record_offset = piece.record_offset;
+            let data = base.body.data.clone().ok_or(Error::Invalid)?;
             let suite = base.suite.clone();
             let task_volume = volume.clone();
             tasks.spawn(async move {
@@ -198,18 +199,24 @@ impl SpoolStore {
                     .work_memory(u64::from(chunk_len) * 3 + 256)?;
                 let bytes = task_volume
                     .store
-                    .get_data(&name, chunk_len as usize + 64)
+                    .get_data_range(
+                        &name,
+                        u64::from(record_offset),
+                        chunk_len as usize
+                            + crate::crypto::encryption::nonce_size(&suite)?
+                            + crate::crypto::encryption::TAG_SIZE,
+                    )
                     .await?
                     .ok_or(Error::ChunkMissing)?
                     .bytes;
-                let plaintext = objects::open_chunk(
-                    &key,
-                    &task_volume.fs_id,
-                    &name,
-                    &suite,
-                    chunk_len,
-                    &bytes,
-                )?;
+                let context = crate::format::data_chunk::RecordContext {
+                    filesystem_id: &task_volume.fs_id,
+                    data_id: &data.id,
+                    object_key: &name,
+                    offset: record_offset,
+                };
+                let key = crate::crypto::SecretKey::from_bytes(data.key);
+                let plaintext = objects::open_record(&key, &context, &suite, chunk_len, &bytes)?;
                 Ok::<_, Error>((group, plaintext, memory))
             });
             if tasks.len() >= volume.parallelism {

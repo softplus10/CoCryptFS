@@ -75,6 +75,10 @@ fn main() {
         id: [2; 16],
         kind: FILE,
         generation: 1,
+        data: Some(DataContext {
+            id: [8; 16],
+            key: [9; 32],
+        }),
         metadata: Default::default(),
         lease: None,
         deleted: false,
@@ -82,10 +86,13 @@ fn main() {
 
         mutations: vec![],
         content: InodeContent::Chunks(ChunkedContent {
-            naming: naming.clone(),
             size: 10 * 1024 * 1024 * 1024,
-            extents: (0..1280)
-                .map(|i| ChunkSlice::whole(i * 8 * 1048576, 8 * 1048576, [4; 16], i))
+            extents: (0u64..1280)
+                .map(|i| {
+                    let mut id = [4; 16];
+                    id[..8].copy_from_slice(&i.to_le_bytes());
+                    ChunkSlice::whole(i * 8 * 1048576, 8 * 1048576, id, 0)
+                })
                 .collect(),
         }),
         extensions: vec![],

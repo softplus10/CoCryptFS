@@ -1,0 +1,183 @@
+//! Mount-local immutable UUID packs shared by concurrently committing inodes.
+//! Records retain their data context, independent nonce/tag and authenticated offset.
+use super::{Error, Loaded, Piece, Result, Volume, resources};
+use crate::{
+    crypto::{self, objects},
+    format::{
+        data_chunk::{MAX_PACK_RECORDS, RecordContext},
+        header::Algorithm,
+    },
+    storage::s3::PutResult,
+};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+type Status = Option<std::result::Result<(), Arc<Error>>>;
+pub(super) type Receipt = watch::Receiver<Status>;
+pub(super) struct Snapshot {
+    pub offset: u64,
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub memory: resources::Memory,
+}
+struct Record {
+    piece: Piece,
+    data: crate::format::inode::DataContext,
+    suite: Algorithm,
+    snapshot: Snapshot,
+}
+struct Pack {
+    id: [u8; 16],
+    plaintext_bytes: usize,
+    encoded_bytes: u32,
+    records: Vec<Record>,
+    status: watch::Sender<Status>,
+}
+#[derive(Default)]
+pub(super) struct PackWriter {
+    pending: Mutex<Option<Pack>>,
+}
+impl PackWriter {
+    fn fits(pack: &Pack, bytes: usize, records: usize, target: usize) -> bool {
+        pack.plaintext_bytes + bytes <= target && pack.records.len() + records <= MAX_PACK_RECORDS
+    }
+    pub fn joining(&self, bytes: usize, records: usize, target: usize) -> Option<[u8; 16]> {
+        self.pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|p| Self::fits(p, bytes, records, target))
+            .map(|p| p.id)
+    }
+    pub fn submit(
+        &self,
+        volume: &Arc<Volume>,
+        base: &Loaded,
+        snapshots: Vec<Snapshot>,
+    ) -> Result<(Vec<Piece>, Receipt)> {
+        let bytes: usize = snapshots.iter().map(|s| s.bytes.len()).sum();
+        if snapshots.is_empty()
+            || snapshots.len() > MAX_PACK_RECORDS
+            || bytes > volume.chunk_size
+            || snapshots.iter().any(|s| s.bytes.is_empty())
+        {
+            return Err(Error::Invalid);
+        }
+        let nonce_size = crypto::encryption::nonce_size(&base.suite)?;
+        let data = base.body.data.as_ref().ok_or(Error::Invalid)?;
+        let fresh_id = crypto::random_uuid()?;
+        let mut pending = self.pending.lock().unwrap();
+        let previous = if pending
+            .as_ref()
+            .is_some_and(|p| !Self::fits(p, bytes, snapshots.len(), volume.chunk_size))
+        {
+            pending.take()
+        } else {
+            None
+        };
+        let created = pending.is_none();
+        let pack = pending.get_or_insert_with(|| Pack {
+            id: fresh_id,
+            plaintext_bytes: 0,
+            encoded_bytes: 0,
+            records: vec![],
+            status: watch::channel(None).0,
+        });
+        let mut pieces = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let len = snapshot.bytes.len() as u32;
+            let piece = Piece::whole(snapshot.offset, len, pack.id, pack.encoded_bytes);
+            pack.encoded_bytes += len + nonce_size as u32 + crypto::encryption::TAG_SIZE as u32;
+            pack.plaintext_bytes += len as usize;
+            pieces.push(piece.clone());
+            pack.records.push(Record {
+                piece,
+                data: data.clone(),
+                suite: base.suite.clone(),
+                snapshot,
+            });
+        }
+        let receipt = pack.status.subscribe();
+        let id = pack.id;
+        let full =
+            pack.plaintext_bytes == volume.chunk_size || pack.records.len() == MAX_PACK_RECORDS;
+        let sealed = if full { pending.take() } else { None };
+        drop(pending);
+        for pack in previous.into_iter().chain(sealed) {
+            Self::upload(volume.clone(), pack);
+        }
+        if created && !full {
+            let volume = volume.clone();
+            tokio::spawn(async move {
+                // Bound the coalescing delay; fsync never waits for a pack to fill.
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                let pack = {
+                    let mut pending = volume.packs.pending.lock().unwrap();
+                    if pending.as_ref().is_some_and(|p| p.id == id) {
+                        pending.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pack) = pack {
+                    Self::upload(volume, pack);
+                }
+            });
+        }
+        Ok((pieces, receipt))
+    }
+    fn upload(volume: Arc<Volume>, pack: Pack) {
+        tokio::spawn(async move {
+            let status = pack.status.clone();
+            let result = async {
+                let name = volume.data_name(&pack.id);
+                let fs = volume.fs_id;
+                let encrypt_name = name.clone();
+                let (bytes, _memory) = tokio::task::spawn_blocking(move || {
+                    let mut encoded = Vec::with_capacity(pack.encoded_bytes as usize);
+                    let mut memory = Vec::with_capacity(pack.records.len());
+                    for record in pack.records {
+                        let context = RecordContext {
+                            filesystem_id: &fs,
+                            data_id: &record.data.id,
+                            object_key: &encrypt_name,
+                            offset: record.piece.record_offset,
+                        };
+                        if encoded.len() != context.offset as usize {
+                            return Err(Error::Invalid);
+                        }
+                        encoded.extend_from_slice(&objects::seal_record(
+                            &crypto::SecretKey::from_bytes(record.data.key),
+                            &context,
+                            &record.suite,
+                            &record.snapshot.bytes,
+                        )?);
+                        memory.push(record.snapshot.memory);
+                    }
+                    Ok::<_, Error>((encoded, memory))
+                })
+                .await??;
+                match volume.store.put_data(&name, bytes, None).await? {
+                    PutResult::Applied(_) => Ok(()),
+                    PutResult::Conflict => {
+                        Err(Error::Other("immutable UUID pack collision".into()))
+                    }
+                }
+            }
+            .await;
+            status.send_replace(Some(result.map_err(Arc::new)));
+        });
+    }
+}
+pub(super) async fn completed(mut receipt: Receipt) -> Result<()> {
+    loop {
+        let status = receipt.borrow().clone();
+        if let Some(result) = status {
+            return result.map_err(|e| e.clone_preserving_errno("data pack upload"));
+        }
+        receipt
+            .changed()
+            .await
+            .map_err(|_| Error::Other("data pack upload cancelled".into()))?;
+    }
+}

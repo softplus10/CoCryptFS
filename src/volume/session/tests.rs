@@ -1,7 +1,10 @@
 //! Deterministic loopback S3 fixture with controllable upload gates/failures.
+mod cow;
 mod directory_and_password;
 mod garbage_collection;
 mod keys;
+mod offline_snapshots;
+mod packs;
 mod scaling;
 mod slices;
 mod writeback;
@@ -15,7 +18,7 @@ use crate::{
     storage::s3::{Connection, PutResult},
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
@@ -43,6 +46,8 @@ struct State {
     get_requests: AtomicUsize,
     chunk_gets: Mutex<HashMap<String, usize>>,
     chunk_put_bytes: AtomicUsize,
+    pack_puts: AtomicUsize,
+    pack_get_bytes: AtomicUsize,
     list_requests: AtomicUsize,
     list_page_size: AtomicUsize,
     change_on_list: Mutex<Option<(usize, String)>>,
@@ -84,6 +89,8 @@ impl Server {
             get_requests: AtomicUsize::new(0),
             chunk_gets: Mutex::new(HashMap::new()),
             chunk_put_bytes: AtomicUsize::new(0),
+            pack_puts: AtomicUsize::new(0),
+            pack_get_bytes: AtomicUsize::new(0),
             list_requests: AtomicUsize::new(0),
             list_page_size: AtomicUsize::new(1000),
             change_on_list: Mutex::new(None),
@@ -144,6 +151,7 @@ impl Server {
             root: [2; 16],
             store: Arc::new(Connection::test_client(&self.endpoint)),
             prefix: "unit/".into(),
+            data_prefix: "unit/".into(),
             master: SecretKey::generate().unwrap(),
             names: NamingConfig {
                 algorithm: naming::algorithm().unwrap(),
@@ -153,12 +161,17 @@ impl Server {
             chunk_size,
             parallelism: 2,
             resources: Arc::new(super::super::resources::Resources::default()),
+            packs: super::super::packs::PackWriter::default(),
         });
         let mut loaded = Loaded {
             body: InodeBody {
                 id: [4; 16],
                 kind: FILE,
                 generation: 0,
+                data: Some(inode::DataContext {
+                    id: [8; 16],
+                    key: [9; 32],
+                }),
                 metadata: Default::default(),
                 lease: None,
                 deleted: false,
@@ -251,7 +264,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
     if lost_put == Some(false) {
         return Ok(());
     }
-    let (status, bytes, etag) = match method {
+    let (mut status, mut bytes, etag) = match method {
         "HEAD" => match s.objects.lock().unwrap().get(&key).cloned() {
             Some((_, e)) => (200, Vec::new(), Some(e)),
             None => (404, Vec::new(), None),
@@ -349,7 +362,10 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     if !is_inode {
                         s.chunk_put_bytes.fetch_add(body.len(), Ordering::SeqCst);
                     }
-                    objects.insert(key, (body, etag.clone()));
+                    if key.contains("/packs/") {
+                        s.pack_puts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    objects.insert(key.clone(), (body, etag.clone()));
                     if !is_inode {
                         s.completed.fetch_add(1, Ordering::SeqCst);
                     }
@@ -362,11 +378,38 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
         }
         _ => (400, Vec::new(), None),
     };
+    let mut content_range = None;
+    if method == "GET"
+        && status == 200
+        && let Some(range) = headers.get("range")
+    {
+        let (start, end) = range
+            .strip_prefix("bytes=")
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        let start: usize = start.parse().unwrap();
+        let end: usize = end.parse().unwrap();
+        if start > end || end >= bytes.len() {
+            status = 416;
+            bytes.clear();
+        } else {
+            content_range = Some(format!("bytes {start}-{end}/{}", bytes.len()));
+            bytes = bytes[start..=end].to_vec();
+            status = 206;
+        }
+    }
     write!(
         stream,
         "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nConnection: close\r\n",
         bytes.len()
     )?;
+    if method == "GET" && status == 206 && key.contains("/packs/") {
+        s.pack_get_bytes.fetch_add(bytes.len(), Ordering::SeqCst);
+    }
+    if let Some(r) = content_range {
+        write!(stream, "Content-Range: {r}\r\n")?;
+    }
     if let Some(e) = etag {
         write!(stream, "ETag: {e}\r\n")?;
     }
@@ -472,15 +515,22 @@ async fn wait_for(mut predicate: impl FnMut() -> bool) {
 }
 
 fn chunk_names(volume: &Volume, body: &InodeBody) -> Vec<String> {
-    let InodeContent::Chunks(config) = &body.content else {
-        return vec![];
-    };
     let mut seen = BTreeSet::new();
     pieces(body)
         .iter()
-        .map(|p| volume.chunk_name(&config.naming, p).unwrap())
+        .map(|p| volume.data_name(&p.object))
         .filter(|name| seen.insert(name.clone()))
         .collect()
+}
+
+// Simulate an exclusive offline sweep in stale-reader tests that deliberately
+// retain an old client snapshot. Runtime publication never performs this sweep.
+fn collect_old_packs(server: &Server, volume: &Volume, old: &[String], next: &InodeBody) {
+    let retained = chunk_names(volume, next);
+    let mut objects = server.state.objects.lock().unwrap();
+    for name in old.iter().filter(|n| !retained.contains(n)) {
+        objects.remove(name);
+    }
 }
 
 #[tokio::test]
@@ -631,7 +681,7 @@ async fn unapplied_chunk_put_connection_loss_fails_fsync_and_retry_keeps_bytes()
 }
 
 #[tokio::test]
-async fn lost_inode_put_reply_readback_confirms_commit_before_chunk_retirement() {
+async fn lost_inode_put_reply_readback_confirms_commit_without_deleting_packs() {
     let server = Server::new();
     let (volume, mut file) = server.file().await;
     file.write(0, &vec![1; 128 * 1024]).await.unwrap();
@@ -644,7 +694,7 @@ async fn lost_inode_put_reply_readback_confirms_commit_before_chunk_retirement()
     file.commit().await.unwrap();
     assert!(!file.is_dirty());
     assert!(
-        !server
+        server
             .state
             .objects
             .lock()
@@ -710,7 +760,7 @@ async fn truncated_chunk_download_does_not_cache_partial_plaintext_or_refresh_in
 }
 
 #[tokio::test]
-async fn successful_cas_retires_only_excluded_chunks_and_truncate_retires_the_rest() {
+async fn successful_cas_changes_references_and_retains_packs_until_volume_gc() {
     let server = Server::new();
     let (volume, mut file) = server.file().await;
     file.write(0, &vec![1; 3 * 128 * 1024]).await.unwrap();
@@ -724,18 +774,18 @@ async fn successful_cas_retires_only_excluded_chunks_and_truncate_retires_the_re
     assert_eq!(before[2], after[2]);
     {
         let objects = server.state.objects.lock().unwrap();
-        assert!(!objects.contains_key(&before[1]));
+        assert!(objects.contains_key(&before[1]));
         assert!(after.iter().all(|name| objects.contains_key(name)));
     }
     file.resize(3).unwrap();
     file.commit().await.unwrap();
     assert_eq!(file.read(0, 10).await.unwrap(), vec![1; 3]);
     let objects = server.state.objects.lock().unwrap();
-    assert!(after.iter().all(|name| !objects.contains_key(name)));
+    assert!(after.iter().all(|name| objects.contains_key(name)));
 }
 
 #[tokio::test]
-async fn failed_publication_does_not_delete_and_failed_deletion_does_not_fail_commit() {
+async fn failed_publication_preserves_packs_and_success_does_not_depend_on_delete() {
     let server = Server::new();
     let (volume, mut file) = server.file().await;
     file.write(0, &vec![1; 128 * 1024]).await.unwrap();
@@ -762,7 +812,7 @@ async fn failed_publication_does_not_delete_and_failed_deletion_does_not_fail_co
     file.commit().await.unwrap();
     assert_ne!(file.base.etag, baseline);
     assert!(!file.is_dirty());
-    assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 0);
     assert!(
         server
             .state
@@ -788,6 +838,7 @@ async fn missing_old_chunk_refreshes_reader_and_invalidates_all_cached_indices()
     let len = 5 * 128 * 1024;
     writer.write(0, &vec![1; len]).await.unwrap();
     writer.commit().await.unwrap();
+    let old_packs = chunk_names(&volume, &writer.base.body);
     let mut reader = volume.file(writer.base.clone(), &server.cache).unwrap();
     assert_eq!(reader.read(0, 1).await.unwrap(), [1]); // prefetch first four
     let mut prefix = vec![1; 128 * 1024];
@@ -800,6 +851,7 @@ async fn missing_old_chunk_refreshes_reader_and_invalidates_all_cached_indices()
         .await
         .unwrap();
     writer.commit().await.unwrap();
+    collect_old_packs(&server, &volume, &old_packs, &writer.base.body);
     let bytes = reader.read(0, len).await.unwrap();
     assert_eq!(&bytes[..5], b"first");
     assert_eq!(&bytes[len - 4..], b"last");
@@ -814,20 +866,24 @@ async fn missing_old_chunk_refreshes_to_inline_or_sparse_eof_without_old_bytes()
     let (volume, mut writer) = server.file().await;
     writer.write(0, &vec![7; 256 * 1024]).await.unwrap();
     writer.commit().await.unwrap();
+    let old_packs = chunk_names(&volume, &writer.base.body);
     let mut reader = volume.file(writer.base.clone(), &server.cache).unwrap();
     writer.resize(3).unwrap();
     writer.write(0, b"new").await.unwrap();
     writer.commit().await.unwrap();
+    collect_old_packs(&server, &volume, &old_packs, &writer.base.body);
     assert!(reader.read(128 * 1024, 10).await.unwrap().is_empty());
     assert_eq!(reader.size, 3);
     assert_eq!(reader.read(0, 10).await.unwrap(), b"new");
 
     writer.write(0, &vec![9; 256 * 1024]).await.unwrap();
     writer.commit().await.unwrap();
+    let old_packs = chunk_names(&volume, &writer.base.body);
     let mut reader = volume.file(writer.base.clone(), &server.cache).unwrap();
     writer.resize(0).unwrap();
     writer.resize(512 * 1024).unwrap();
     writer.commit().await.unwrap();
+    collect_old_packs(&server, &volume, &old_packs, &writer.base.body);
     assert_eq!(reader.read(100, 200).await.unwrap(), vec![0; 200]);
     assert_eq!(reader.size, 512 * 1024);
     assert_eq!(reader.base.etag, writer.base.etag);
@@ -995,46 +1051,20 @@ async fn stale_merge_preserves_live_slices_and_conflict_never_deletes_predecesso
 }
 
 #[tokio::test]
-async fn delayed_cleanup_cannot_delete_chunks_from_a_later_commit() {
+async fn repeated_commits_never_require_data_pack_deletion() {
     let server = Server::new();
-    let (volume, mut first) = server.file().await;
-    first.write(0, &vec![0; 2 * 128 * 1024]).await.unwrap();
-    first.commit().await.unwrap();
-    let mut first_bytes = vec![1; 128 * 1024];
-    first_bytes[100..105].copy_from_slice(b"first");
-    first.write(0, &first_bytes).await.unwrap();
+    let (volume, mut file) = server.file().await;
+    file.write(0, &vec![1; 128 * 1024]).await.unwrap();
+    file.commit().await.unwrap();
+    let old = chunk_names(&volume, &file.base.body);
     *server.state.block_delete.lock().unwrap() = true;
-    let pending = tokio::spawn(async move {
-        first.commit().await.unwrap();
-        first
-    });
-    wait_for(|| server.state.delete_started.load(Ordering::SeqCst) == 1).await;
-    let loaded = volume.load([4; 16]).await.unwrap();
-    let mut second = volume.file(loaded, &server.cache).unwrap();
-    let mut second_bytes = vec![2; 128 * 1024];
-    second_bytes[200..206].copy_from_slice(b"second");
-    second.write(128 * 1024, &second_bytes).await.unwrap();
-    let later = tokio::spawn(async move {
-        second.commit().await.unwrap();
-        second
-    });
-    wait_for(|| server.state.delete_started.load(Ordering::SeqCst) == 2).await;
-    server.release();
-    pending.await.unwrap();
-    let second = later.await.unwrap();
-    let latest = volume.load([4; 16]).await.unwrap();
-    assert_eq!(latest.etag, second.base.etag);
-    assert!(
-        chunk_names(&volume, &latest.body).iter().all(|name| server
-            .state
-            .objects
-            .lock()
-            .unwrap()
-            .contains_key(name))
-    );
-    let mut reader = volume.file(latest, &server.cache).unwrap();
-    assert_eq!(reader.read(100, 5).await.unwrap(), b"first");
-    assert_eq!(reader.read(128 * 1024 + 200, 6).await.unwrap(), b"second");
+    file.write(0, &vec![2; 128 * 1024]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), file.commit())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.state.delete_started.load(Ordering::SeqCst), 0);
+    assert!(server.state.objects.lock().unwrap().contains_key(&old[0]));
 }
 
 #[tokio::test]

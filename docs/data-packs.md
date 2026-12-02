@@ -1,0 +1,127 @@
+# UUID data packs (inode v10)
+
+File data lives in immutable `packs/<uuid>` objects. The UUID is generated with a
+cryptographic RNG (UUID v4); it is stored in the encrypted inode's extent records.
+Inode and metadata-page object naming continues to use its existing keyed naming.
+There is no per-file data naming secret or allocation/index pair in inode v10.
+
+## Wire layout and references
+
+```text
+packs/<uuid>:
+  record 0: nonce | ciphertext | authentication tag
+  record 1: nonce | ciphertext | authentication tag
+  ...
+
+inode A -> object UUID + record byte offset + plaintext length + logical slice
+inode B -> the same object UUID + a different record offset + its logical slice
+```
+
+**Nonces are in each data record's header, not in the inode.** The authenticated
+inode supplies the cipher suite, physical record start and expected plaintext
+length. The encoded length is `nonce_size + plaintext_length + 16`. Each record
+uses a file data key and a fresh random nonce. The random data key and stable
+data ID live inside the encrypted inode body, independently of the inode key/ID.
+AAD binds the filesystem, object key, data ID, physical record offset, suite,
+nonce and full plaintext length under the `CoCryptFS/pack-record\0` domain, schema 2.
+Logical clipping does not change the record or nonce; relocating/compacting a
+record requires re-encryption.
+Unrelated files use independent data contexts. Whole-file COW clones retain the
+same data context and record references, with private inode keys and index pages;
+see [copy-on-write](copy-on-write.md). No wrapped key is added to pack records.
+
+```rust
+ChunkSlice {
+    offset: u64,           // logical file start
+    len: u32,              // referenced plaintext length
+    object: [u8; 16],      // pack UUID
+    record_offset: u32,    // nonce header's byte offset in the pack
+    chunk_offset: u32,     // source offset within the decrypted record
+    chunk_len: u32,        // complete authenticated record plaintext length
+}
+ChunkedContent { size: u64, extents: Vec<ChunkSlice> }
+```
+
+Gaps between ordered extents are zero-filled holes. Repeated references to a
+record must agree on its full plaintext length. Read requests use exact S3 Range
+GETs for complete records and authenticate before copying their referenced slices
+into the local spool. `Content-Range` and returned lengths are checked. Records
+are deduplicated within a read by `(object, record_offset)`. Reading one record
+does not download or decrypt other inodes' records. Large individual records still
+require complete-record reads; this is not independently authenticated arbitrary
+plaintext-range decryption.
+
+## Packing and fsync
+
+A volume-local pack writer combines disjoint dirty ranges from a session into a
+single submission. Concurrent submissions from other inodes can join the same
+pending pack. Packs are bounded by the configured chunk plaintext target (8 MiB
+by default) and 1,024 records. Encoded sizes additionally include nonce/tag overhead;
+the format safety bound is 64 MiB plaintext plus 1,024 maximum-sized record headers.
+Larger submissions split into packs. Full packs upload immediately; a partial pack
+has a bounded 1 ms coalescing window, so fsync never waits for it to fill.
+
+Memory for snapshots, encryption and pack assembly is reserved before accepting
+snapshots into the writer and remains charged through upload. Session parallelism
+bounds outstanding pack receipts. Existing full append records can upload before
+fsync; overwrite ranges remain locally mutable until their commit barrier.
+
+Publication has two dependent phases:
+
+1. All referenced UUID packs finish their create-only PUTs.
+2. Each inode independently publishes its metadata with If-Match CAS.
+
+The pack does not implement a multi-inode transaction or a one-PUT durable log
+commit. One inode's CAS failure leaves the successful inode committed. Its data
+pack remains intact, and retry can reuse already uploaded records. Pack upload
+failure reaches all waiting sessions and leaves accepted local plaintext available
+for explicit retry. No inode may publish a reference before its pack receipt succeeds.
+
+## Reclamation and coherence
+
+Runtime inode commits **never delete data packs**, including packs that appear
+unreferenced by that inode: another inode may still use them. Exclusive offline
+GC marks pack UUIDs from every reachable inode, validates record bounds against
+listed object sizes, and deletes a pack only when it has no live inode references.
+The `packs/<32 lowercase hex digits>` namespace is reserved for filesystem-owned
+objects, alongside the existing 64-hex metadata object names.
+
+Dead records inside a live pack remain stored. Pack compaction and an online
+cross-inode reference/reclamation protocol are future work. A failed commit can
+also leave unreachable whole packs for offline collection.
+
+Old open snapshots may keep reading retained data packs after another writer's
+commit. A new clean open validates the inode ETag and refreshes shared local
+working state. Runtime deletion of replaced private metadata index pages retains
+its existing missing-page refresh behavior. Offline GC still requires exclusive
+access; it is not safe to sweep while mounts are active.
+
+## Compatibility and validation
+
+Inode envelopes and bodies are v10; file-index pages are v3. Header v4 and directory
+payloads are unchanged. Metadata/index pages retain compact data-chunk v2 crypto;
+File data uses the record AAD above. Inode v1–v9 volumes and schema-1 data records
+are rejected, with no automatic migration, as permitted by the development format policy.
+
+Tests cover one pack for 32 disjoint patches, cross-inode sharing and range reads,
+per-record nonce placement, data-ID/offset/object/tag authentication for both AEAD
+suites, independent inode-CAS failure, shared upload failure/retry, partial slices,
+truncate/re-extension, index promotion and last-inode-reference offline GC.
+
+On 2026-12-01, `cargo test --locked --all-targets` passed 150 default tests;
+clippy with warnings denied and the debug build also passed. Seven real MinIO
+tests, the development FUSE smoke test and async-close checks passed. The mounted
+three-client runner passed all 13 mapping scenarios, 1,050 fsync appends, the
+1,200-entry indexed-directory checks and the 1 MiB spool-budget checks. Offline
+GC removed 365 unreferenced objects (17,418,691 listed bytes); retained contents
+were verified after remount.
+
+The controlled patch test observed one data PUT for 32 separated 4 KiB changes:
+131,072 plaintext bytes plus 1,280 bytes of XChaCha20 nonce/tag overhead. The
+cross-inode test observed one data PUT for two concurrent 96 KiB submissions and
+a cold range read of only one owner's 98,344-byte record. These are request-count
+and correctness checks. The [paired MinIO IOPS comparison](benchmarks/uuid-packs-minio-iops-2026-12-01.md)
+measures final-only and every-write fsync separately. The
+[R2 IOPS comparison](benchmarks/uuid-packs-r2-iops-2026-12-02.md) completed 24 measured
+profiles and a separate batched-patch/remount SHA-256 probe. R2 results were mixed
+under varying remote conditions; they do not establish a consistent performance gain.

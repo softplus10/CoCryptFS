@@ -22,6 +22,14 @@ pub trait ObjectStore: Send + Sync {
         self.get(key, limit)
     }
 
+    /// Read one complete independently authenticated record from an immutable pack.
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>>;
+
     fn put<'a>(
         &'a self,
         key: &'a str,
@@ -72,6 +80,14 @@ impl ObjectStore for Connection {
         Box::pin(Connection::get_data(self, key, limit))
     }
 
+    fn get_data_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: usize,
+    ) -> BoxFuture<'a, Result<Option<StoredObject>, ConnectionError>> {
+        Box::pin(Connection::get_data_range(self, key, offset, len))
+    }
     fn put<'a>(
         &'a self,
         key: &'a str,

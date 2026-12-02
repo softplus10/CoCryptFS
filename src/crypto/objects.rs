@@ -298,3 +298,39 @@ pub fn open_chunk(
     enc::decrypt_in_place(suite, &key, chunk.nonce, &aad, &mut plaintext)?;
     Ok(plaintext)
 }
+
+/// Nonce is stored in the record header, not the inode. Authenticate the pack,
+/// record position and stable data ID independently of inode identity/logical slices.
+pub fn seal_record(
+    data_key: &SecretKey,
+    context: &data_chunk::RecordContext<'_>,
+    suite: &Algorithm,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    if plaintext.is_empty() || plaintext.len() > MAX_CHUNK_PLAINTEXT {
+        return Err(Error::Invalid("record length"));
+    }
+    let key = kdf::derive(data_key, context.filesystem_id, kdf::Purpose::DataRecord)?;
+    let nonce = enc::nonce(suite)?;
+    let aad = context.aad(suite, &nonce, plaintext.len() as u32)?;
+    let mut out = Vec::with_capacity(nonce.len() + plaintext.len() + enc::TAG_SIZE);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(plaintext);
+    let tag = enc::encrypt_detached(suite, &key, &nonce, &aad, &mut out[nonce.len()..])?;
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+pub fn open_record(
+    data_key: &SecretKey,
+    context: &data_chunk::RecordContext<'_>,
+    suite: &Algorithm,
+    expected_len: u32,
+    bytes: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let record = DataChunkObject::decode(bytes, suite, expected_len)?;
+    let key = kdf::derive(data_key, context.filesystem_id, kdf::Purpose::DataRecord)?;
+    let aad = context.aad(suite, record.nonce, expected_len)?;
+    let mut plaintext = Zeroizing::new(record.ciphertext.to_vec());
+    enc::decrypt_in_place(suite, &key, record.nonce, &aad, &mut plaintext)?;
+    Ok(plaintext)
+}

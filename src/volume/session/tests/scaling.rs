@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    format::{directory::Entry, header::NamingConfig},
+    format::directory::Entry,
     volume::{GcOptions, resources::Limits},
 };
 
@@ -87,7 +87,7 @@ async fn conditional_upload_retry_keeps_bytes_and_does_not_rebase_stale_etag() {
     );
 }
 
-async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
+pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
     let v = Volume::format(
         Connection::test_client(&server.endpoint),
         "unit/".into(),
@@ -99,18 +99,13 @@ async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
     .unwrap();
     let loaded = v.create(v.root, "large", inode::FILE).await.unwrap();
     let id = loaded.body.id;
-    let naming = NamingConfig {
-        algorithm: naming::algorithm().unwrap(),
-        key: [71; 32],
-    };
-    let allocation = [72; 16];
+    let object = [72; 16];
     let mut body = loaded.body.clone();
     body.generation = 6000;
     body.content = InodeContent::Chunks(ChunkedContent {
-        naming: naming.clone(),
         size: 128 * 5000,
         extents: (0..5000)
-            .map(|i| Piece::whole(i * 128, 128, allocation, i))
+            .map(|i| Piece::whole(i * 128, 128, object, (i * 168) as u32))
             .collect(),
     });
     body.mutations = (1..=5000)
@@ -121,28 +116,31 @@ async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
             ranges: vec![(generation * 64, generation * 64 + 1)],
         })
         .collect();
-    let mut stored = Vec::new();
+    let name = v.data_name(&object);
+    let mut bytes = vec![];
     for index in 0..5000 {
-        let piece = Piece {
-            offset: index * 128,
-            len: 128,
-            allocation,
-            index,
-            chunk_offset: 0,
-            chunk_len: 128,
+        let context = crate::format::data_chunk::RecordContext {
+            filesystem_id: &v.fs_id,
+            data_id: &loaded.body.data.as_ref().unwrap().id,
+            object_key: &name,
+            offset: (index * 168) as u32,
         };
-        let name = v.chunk_name(&naming, &piece).unwrap();
-        let bytes = objects::seal_chunk(
-            &loaded.key,
-            &v.fs_id,
-            &name,
-            &loaded.suite,
-            &[(index % 251) as u8; 128],
-        )
-        .unwrap();
-        stored.push((name, (bytes, format!("\"data-{index}\""))));
+        bytes.extend_from_slice(
+            &objects::seal_record(
+                &SecretKey::from_bytes(loaded.body.data.as_ref().unwrap().key),
+                &context,
+                &loaded.suite,
+                &[(index % 251) as u8; 128],
+            )
+            .unwrap(),
+        );
     }
-    server.state.objects.lock().unwrap().extend(stored);
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .insert(name, (bytes, "\"large-pack\"".into()));
     v.publish_file(&loaded, body).await.unwrap();
     (v, id)
 }
@@ -438,7 +436,14 @@ async fn indexed_inline_history_never_discloses_the_volume_naming_key() {
     let InodeContent::Indexed(root) = &cold.body.content else {
         panic!()
     };
-    assert_ne!(root.naming.key, v.names.key);
+    assert!(
+        !cold
+            .body
+            .encode()
+            .unwrap()
+            .windows(32)
+            .any(|w| w == v.names.key)
+    );
     assert!(root.extents.is_none());
     let child = &root.versions.as_ref().unwrap().child;
     let first = v.file_page_name(&cold, child).unwrap();

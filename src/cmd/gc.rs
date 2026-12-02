@@ -81,6 +81,10 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         report.logical_file_bytes
     );
     println!(
+        "Snapshots: {}, retained snapshot inodes: {}",
+        report.snapshots, report.snapshot_inodes
+    );
+    println!(
         "Unreferenced: {} objects, {} bytes",
         report.unreferenced_objects, report.unreferenced_bytes
     );

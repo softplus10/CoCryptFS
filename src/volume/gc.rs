@@ -28,6 +28,8 @@ pub struct GcReport {
     pub listed_objects: usize,
     pub listed_bytes: u64,
     pub live_inodes: usize,
+    pub snapshots: usize,
+    pub snapshot_inodes: usize,
     pub live_objects: usize,
     pub live_bytes: u64,
     /// Regular-file logical bytes, counting hard-linked inodes once.
@@ -38,7 +40,13 @@ pub struct GcReport {
     pub deleted_objects: usize,
     pub deleted_bytes: u64,
 }
-type Inventory = BTreeMap<String, ListedObject>;
+pub(super) type Inventory = BTreeMap<String, ListedObject>;
+pub(super) struct Reachable {
+    pub objects: BTreeSet<String>,
+    pub inodes: BTreeMap<[u8; 16], u8>,
+    pub etags: BTreeMap<String, String>,
+    pub logical_bytes: u64,
+}
 
 fn add(total: &mut u64, value: u64) -> Result<()> {
     *total = total.checked_add(value).ok_or(Error::TooLarge)?;
@@ -55,14 +63,32 @@ fn mark(live: &mut BTreeSet<String>, inventory: &Inventory, key: String) -> Resu
 }
 fn owned_key(prefix: &str, key: &str) -> bool {
     key.strip_prefix(prefix).is_some_and(|name| {
-        name.len() == 64
-            && name
+        if name == "snapshots/catalog" {
+            return true;
+        }
+        if let Some(rest) = name.strip_prefix("snapshots/") {
+            return rest.split_once('/').is_some_and(|(id, metadata)| {
+                id.len() == 32
+                    && metadata.len() == 64
+                    && id
+                        .bytes()
+                        .chain(metadata.bytes())
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            });
+        }
+        let (value, len) = match name.strip_prefix("packs/") {
+            Some(id) => (id, 32),
+            None => (name, 64),
+        };
+        value.len() == len
+            && value
                 .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     })
 }
+
 impl Volume {
-    async fn gc_inventory(&self, max: usize) -> Result<Inventory> {
+    pub(super) async fn gc_inventory(&self, max: usize) -> Result<Inventory> {
         if max == 0 {
             return Err(Error::Invalid);
         }
@@ -87,6 +113,78 @@ impl Volume {
                 None => return Ok(inventory),
             }
         }
+    }
+    pub(super) async fn reachable(&self, inventory: &Inventory) -> Result<Reachable> {
+        let mut live = BTreeSet::new();
+        let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
+        let mut todo = vec![(self.root, inode::DIRECTORY)];
+        let mut etags = BTreeMap::new();
+        let mut logical_bytes = 0;
+        while let Some((id, kind)) = todo.pop() {
+            let name = self.inode_name(&id)?;
+            mark(&mut live, inventory, name.clone())?;
+            let mut loaded = self.load(id).await?;
+            self.hydrate_file(&mut loaded).await?;
+            for page in self.index_page_names(&loaded)? {
+                mark(&mut live, inventory, page)?;
+            }
+            if loaded.body.kind != kind || loaded.body.deleted {
+                return Err(Error::Invalid);
+            }
+            if inventory[&name].etag != loaded.etag {
+                return Err(Error::Conflict);
+            }
+            etags.insert(name, loaded.etag.clone());
+            match kind {
+                inode::DIRECTORY => {
+                    let (directory, pages) = self.directory_pages(&loaded).await?;
+                    for page in pages {
+                        mark(&mut live, inventory, page)?;
+                    }
+                    for entry in directory.entries {
+                        if let Some(previous) = seen.get(&entry.id) {
+                            if *previous != entry.kind || entry.kind == inode::DIRECTORY {
+                                return Err(Error::Invalid);
+                            }
+                        } else {
+                            // Deduplicate before queueing: many hard-link names
+                            // must not create an unbounded traversal queue.
+                            if seen.len() >= inventory.len() {
+                                return Err(Error::Invalid);
+                            }
+                            seen.insert(entry.id, entry.kind);
+                            todo.push((entry.id, entry.kind));
+                        }
+                    }
+                }
+                inode::FILE => {
+                    add(&mut logical_bytes, loaded.body.size()?)?;
+                    if let InodeContent::Chunks(_) = &loaded.body.content {
+                        for piece in pieces(&loaded.body) {
+                            let name = self.data_name(&piece.object);
+                            mark(&mut live, inventory, name.clone())?;
+                            let end = u64::from(piece.record_offset)
+                                + u64::from(piece.chunk_len)
+                                + encryption::nonce_size(&loaded.suite)? as u64
+                                + encryption::TAG_SIZE as u64;
+                            if end > inventory[&name].size
+                                || inventory[&name].size > crate::format::data_chunk::MAX_PACK_BYTES
+                            {
+                                return Err(Error::Invalid);
+                            }
+                        }
+                    }
+                }
+                inode::SYMLINK => {} // Do not follow pathname targets.
+                _ => return Err(Error::Invalid),
+            }
+        }
+        Ok(Reachable {
+            objects: live,
+            inodes: seen,
+            etags,
+            logical_bytes,
+        })
     }
     /// All clients, including unlinked open files/mappings and upload workers,
     /// MUST be stopped for the entire scan/sweep. ETags detect some violations,
@@ -116,70 +214,31 @@ impl Volume {
         {
             return Err(Error::Conflict);
         }
-        let mut live = BTreeSet::new();
+        let tree = self.reachable(&inventory).await?;
+        let mut live = tree.objects;
         mark(&mut live, &inventory, header_key)?;
-        let mut seen = BTreeMap::from([(self.root, inode::DIRECTORY)]);
-        let mut todo = vec![(self.root, inode::DIRECTORY)];
         let mut report = GcReport {
             listed_objects: inventory.len(),
+            live_inodes: tree.inodes.len(),
+            logical_file_bytes: tree.logical_bytes,
             ..Default::default()
         };
-        while let Some((id, kind)) = todo.pop() {
-            let name = self.inode_name(&id)?;
-            mark(&mut live, &inventory, name.clone())?;
-            let mut loaded = self.load(id).await?;
-            self.hydrate_file(&mut loaded).await?;
-            for page in self.index_page_names(&loaded)? {
-                mark(&mut live, &inventory, page)?;
-            }
-            if loaded.body.kind != kind || loaded.body.deleted {
+        let (catalog, catalog_etag) = self.read_snapshot_catalog().await?;
+        let key = self.snapshot_catalog_name();
+        mark(&mut live, &inventory, key.clone())?;
+        if inventory[&key].etag != catalog_etag {
+            return Err(Error::Conflict);
+        }
+        for info in &catalog.snapshots {
+            let view = self.snapshot_volume(info);
+            let tree = view.reachable(&inventory).await?;
+            if tree.inodes.len() as u64 != info.inodes || tree.logical_bytes != info.logical_bytes {
                 return Err(Error::Invalid);
             }
-            if inventory[&name].etag != loaded.etag {
-                return Err(Error::Conflict);
-            }
-            match kind {
-                inode::DIRECTORY => {
-                    let (directory, pages) = self.directory_pages(&loaded).await?;
-                    for page in pages {
-                        mark(&mut live, &inventory, page)?;
-                    }
-                    for entry in directory.entries {
-                        if let Some(previous) = seen.get(&entry.id) {
-                            if *previous != entry.kind {
-                                return Err(Error::Invalid);
-                            }
-                        } else {
-                            // Deduplicate before queueing: many hard-link names
-                            // must not create an unbounded traversal queue.
-                            if seen.len() >= inventory.len() {
-                                return Err(Error::Invalid);
-                            }
-                            seen.insert(entry.id, entry.kind);
-                            todo.push((entry.id, entry.kind));
-                        }
-                    }
-                }
-                inode::FILE => {
-                    add(&mut report.logical_file_bytes, loaded.body.size()?)?;
-                    if let InodeContent::Chunks(chunks) = &loaded.body.content {
-                        for piece in pieces(&loaded.body) {
-                            let name = self.chunk_name(&chunks.naming, &piece)?;
-                            mark(&mut live, &inventory, name.clone())?;
-                            let expected = u64::from(piece.chunk_len)
-                                + encryption::nonce_size(&loaded.suite)? as u64
-                                + encryption::TAG_SIZE as u64;
-                            if inventory[&name].size != expected {
-                                return Err(Error::Invalid);
-                            }
-                        }
-                    }
-                }
-                inode::SYMLINK => {} // Do not follow pathname targets.
-                _ => return Err(Error::Invalid),
-            }
+            report.snapshots += 1;
+            report.snapshot_inodes += tree.inodes.len();
+            live.extend(tree.objects);
         }
-        report.live_inodes = seen.len();
         report.live_objects = live.len();
         let mut candidates = Vec::new();
         for (name, object) in &inventory {

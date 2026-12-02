@@ -218,8 +218,8 @@ try:
     os.pwrite(writer,b'newver',0);os.fsync(writer);os.close(writer)
     time.sleep(1.2)
     assert os.pread(snapshot,6,0)==old
-    # Force a cache miss in a superseded fifth chunk, then verify the first
-    # cached chunk is invalidated along with the rest of the old snapshot.
+    # Shared UUID packs remain live until offline GC. A new local open must
+    # validate the inode and refresh the shared working state for existing FDs.
     refresh_path=mounts[0]/'refresh-reader';refresh_len=5*a.chunk_size
     refresh_writer=os.open(refresh_path,os.O_CREAT|os.O_EXCL|os.O_RDWR,0o644)
     for _ in range(5):assert os.write(refresh_writer,bytes(a.chunk_size))==a.chunk_size
@@ -231,7 +231,10 @@ try:
     os.pwrite(refresh_writer,b'first'+bytes(a.chunk_size-5),0)
     os.pwrite(refresh_writer,bytes(a.chunk_size-4)+b'last',refresh_len-a.chunk_size)
     os.fsync(refresh_writer)
-    assert os.pread(refresh_reader,4,refresh_len-4)==b'last'
+    assert os.pread(refresh_reader,4,refresh_len-4)==bytes(4)
+    joined=os.open(mounts[1]/'refresh-reader',os.O_RDONLY)
+    try:assert os.pread(joined,4,refresh_len-4)==b'last'
+    finally:os.close(joined)
     assert os.pread(refresh_reader,5,0)==b'first'
     os.close(refresh_reader);os.close(refresh_writer)
     with open(mounts[0]/'check','rb') as f:assert f.read(6)==b'newver'
@@ -367,7 +370,7 @@ try:
     common[common.index('--password-file')+1]=str(changed_password)
     mounts[2]=start(2)
     assert (mounts[2]/'indexed'/'renamed').read_bytes()==b'0'
-    record('correctness',{'passed':True,'checks':['cross-client','nested-directory','overwrite','truncate','sparse-gap','stale-writer-conflict','unlink','remount','partial-fsync-append','background-close-commit','disjoint-merge','append-first-CAS','snapshot-polling','retired-chunk-refresh','numeric-metadata-permissions','rename-replace','hard-link','open-unlink-write','symlink','rmdir','directory-move-cycle','objectless-16GiB-hole','three-client-merge-12-rounds','namespace-contention-36-rounds','indexed-directory-1200','password-change-and-remount','shared-local-inode','shared-local-truncate','shared-local-fd-flags-and-offsets','clean-open-refresh','concurrent-local-opens','local-atomic-append','mmap-shared-msync-13-checks']})
+    record('correctness',{'passed':True,'checks':['cross-client','nested-directory','overwrite','truncate','sparse-gap','stale-writer-conflict','unlink','remount','partial-fsync-append','background-close-commit','disjoint-merge','append-first-CAS','snapshot-polling','shared-pack-snapshot-and-clean-open-refresh','numeric-metadata-permissions','rename-replace','hard-link','open-unlink-write','symlink','rmdir','directory-move-cycle','objectless-16GiB-hole','three-client-merge-12-rounds','namespace-contention-36-rounds','indexed-directory-1200','password-change-and-remount','shared-local-inode','shared-local-truncate','shared-local-fd-flags-and-offsets','clean-open-refresh','concurrent-local-opens','local-atomic-append','mmap-shared-msync-13-checks']})
     if a.benchmark:
         # Same-directory metadata contention, with each writer on a different mount.
         def small_files(i):

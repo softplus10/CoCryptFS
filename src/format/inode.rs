@@ -3,7 +3,7 @@
 use super::{
     codec,
     common::{MAX_METADATA_SIZE, object_aad, validate_extensions},
-    header::{Extension, FormatError, MAX_EXTENSIONS, NamingConfig, SealedRegion},
+    header::{Extension, FormatError, MAX_EXTENSIONS, SealedRegion},
 };
 use codec::bounded;
 use serde::{Deserialize, Serialize};
@@ -11,8 +11,9 @@ type Result<T> = std::result::Result<T, FormatError>;
 use super::data_chunk::MAX_CHUNK_PLAINTEXT;
 use codec::{bounded_bytes, serialize_bytes};
 use std::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 10;
 pub const FILE: u8 = 1;
 pub const DIRECTORY: u8 = 2;
 pub const SYMLINK: u8 = 3;
@@ -39,6 +40,9 @@ pub struct InodeBody {
     pub id: [u8; 16],
     pub kind: u8,
     pub generation: u64,
+    /// Regular-file data identity/key, protected by this inode's encrypted body.
+    /// Whole-file clones retain this context but receive an independent inode key.
+    pub data: Option<DataContext>,
     pub content: InodeContent,
     pub metadata: super::metadata::Metadata,
     pub lease: Option<DirectoryLease>,
@@ -56,10 +60,26 @@ impl fmt::Debug for InodeBody {
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("generation", &self.generation)
+            .field("data", &self.data)
             .field("content", &self.content)
             .field("metadata", &self.metadata)
             .field("lease", &self.lease)
             .field("extension_count", &self.extensions.len())
+            .finish()
+    }
+}
+
+/// Shared immutable-record context. Never store outside an encrypted inode body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct DataContext {
+    pub id: [u8; 16],
+    pub key: [u8; 32],
+}
+impl fmt::Debug for DataContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataContext")
+            .field("id", &self.id)
+            .field("key", &"[REDACTED]")
             .finish()
     }
 }
@@ -107,31 +127,36 @@ impl fmt::Debug for InodeContent {
     }
 }
 
-/// A logical file range backed by a slice of one complete authenticated object.
+/// A logical file range backed by a slice of one independently authenticated record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkSlice {
     pub offset: u64,
     pub len: u32,
-    pub allocation: [u8; 16],
-    pub index: u64,
+    pub object: [u8; 16],
+    pub record_offset: u32,
     pub chunk_offset: u32,
     pub chunk_len: u32,
 }
 
 impl ChunkSlice {
-    pub fn whole(offset: u64, len: u32, allocation: [u8; 16], index: u64) -> Self {
+    pub fn whole(offset: u64, len: u32, object: [u8; 16], record_offset: u32) -> Self {
         Self {
             offset,
             len,
-            allocation,
-            index,
+            object,
+            record_offset,
             chunk_offset: 0,
             chunk_len: len,
         }
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.len == 0
+        if self.object == [0; 16]
+            || self
+                .record_offset
+                .checked_add(self.chunk_len)
+                .is_none_or(|end| u64::from(end) + 40 > super::data_chunk::MAX_PACK_BYTES)
+            || self.len == 0
             || self.chunk_len == 0
             || self.chunk_len as usize > MAX_CHUNK_PLAINTEXT
             || self
@@ -163,7 +188,6 @@ impl ChunkSlice {
 /// Sparse gaps are implicit between ordered, non-overlapping extents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkedContent {
-    pub naming: NamingConfig,
     pub size: u64,
     #[serde(deserialize_with = "bounded::<_, _, MAX_CHUNK_REFERENCES>")]
     pub extents: Vec<ChunkSlice>,
@@ -171,7 +195,6 @@ pub struct ChunkedContent {
 
 impl ChunkedContent {
     pub fn validate(&self) -> Result<()> {
-        self.naming.algorithm.validate()?;
         if self.size > i64::MAX as u64
             || self.extents.len() > super::file_index::MAX_ENTRIES as usize
         {
@@ -186,7 +209,7 @@ impl ChunkedContent {
                 return Err(FormatError::Invalid("slice extent order"));
             }
             if objects
-                .insert((extent.allocation, extent.index), extent.chunk_len)
+                .insert((extent.object, extent.record_offset), extent.chunk_len)
                 .is_some_and(|previous| previous != extent.chunk_len)
             {
                 return Err(FormatError::Invalid("inconsistent chunk length"));
@@ -272,6 +295,11 @@ impl InodeBody {
         if !matches!(self.kind, FILE | DIRECTORY | SYMLINK) {
             return Err(FormatError::Invalid("inode kind"));
         }
+        if (self.kind == FILE) != self.data.is_some()
+            || self.data.as_ref().is_some_and(|d| d.id == [0; 16])
+        {
+            return Err(FormatError::Invalid("file data context"));
+        }
         if let Some(lease) = &self.lease {
             if self.kind != DIRECTORY || lease.owner == [0; 16] {
                 return Err(FormatError::Invalid("directory lease"));
@@ -343,6 +371,10 @@ impl InodeBody {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         codec::frame(BODY_MAGIC, VERSION, MAX_INODE_SIZE, self)
+    }
+    /// Measure a plaintext body without leaving serialized data keys in freed memory.
+    pub(crate) fn encoded_len(&self) -> Result<usize> {
+        Ok(zeroize::Zeroizing::new(self.encode()?).len())
     }
     /// Parse only after authenticating/decrypting the inode's protected region.
     pub fn decode(plaintext: &[u8]) -> Result<Self> {

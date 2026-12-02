@@ -25,18 +25,9 @@ impl Volume {
             algorithm: crypto::naming::algorithm()?,
             key: key.0,
         };
-        self.chunk_name(
-            &naming,
-            &Piece {
-                offset: 0,
-                len: c.len,
-                allocation: c.id,
-                index: 0,
-                chunk_offset: 0,
-                chunk_len: c.len,
-            },
-        )
+        self.chunk_name(&naming, &c.id, 0)
     }
+
     async fn index_page(
         &self,
         l: &Loaded,
@@ -170,7 +161,6 @@ impl Volume {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let allocated: u64 = pieces.iter().map(|p| u64::from(p.len)).sum();
         let content = ChunkedContent {
-            naming: root.naming.clone(),
             size: root.size,
             extents: pieces,
         };
@@ -393,19 +383,29 @@ impl Volume {
         }
     }
     pub(super) async fn publish_file(&self, l: &Loaded, body: inode::InodeBody) -> Result<Loaded> {
+        self.publish_file_expected(l, body, Some(&l.etag)).await
+    }
+
+    /// New clone inodes use create-only publication after their private pages upload.
+    pub(super) async fn publish_file_expected(
+        &self,
+        l: &Loaded,
+        body: inode::InodeBody,
+        expected: Option<&str>,
+    ) -> Result<Loaded> {
         let count = super::pieces(&body).len();
         let range_count: usize = body.mutations.iter().map(|m| m.ranges.len()).sum();
         if l.index.is_none()
             && count <= 1024
             && body.mutations.len() <= 512
             && range_count <= 2048
-            && body.encode().is_ok()
+            && body.encoded_len().is_ok()
         {
             let wire_memory = Arc::new(
                 self.resources
-                    .memory(body.encode()?.len() as u64 * 8 + 4096)?,
+                    .memory(body.encoded_len()? as u64 * 8 + 4096)?,
             );
-            let etag = self.publish(l, &body, Some(&l.etag)).await?;
+            let etag = self.publish(l, &body, expected).await?;
             return Ok(Loaded {
                 _memory: wire_memory,
                 body,
@@ -424,16 +424,6 @@ impl Volume {
             .as_ref()
             .map(|i| i.pages.clone())
             .unwrap_or_default();
-        let naming = match &body.content {
-            InodeContent::Chunks(c) => c.naming.clone(),
-            _ => match old {
-                Some(root) => root.naming.clone(),
-                None => crate::format::header::NamingConfig {
-                    algorithm: crypto::naming::algorithm()?,
-                    key: crypto::random_array()?,
-                },
-            },
-        };
         let extents = super::pieces(&body)
             .into_iter()
             .map(|p| Record::extent(&p))
@@ -481,7 +471,6 @@ impl Volume {
             } else {
                 inline.len() as u64
             },
-            naming,
             extents,
             versions,
             flags,
@@ -525,9 +514,9 @@ impl Volume {
             .collect::<Result<_>>()?;
         let wire_memory = Arc::new(
             self.resources
-                .memory(wire.encode()?.len() as u64 * 8 + 4096)?,
+                .memory(wire.encoded_len()? as u64 * 8 + 4096)?,
         );
-        let etag = self.publish(l, &wire, Some(&l.etag)).await?;
+        let etag = self.publish(l, &wire, expected).await?;
         self.delete_objects(retired).await;
         Ok(Loaded {
             _memory: wire_memory,

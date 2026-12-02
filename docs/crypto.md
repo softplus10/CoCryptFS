@@ -38,20 +38,27 @@ password --Argon2id--> KEK --AEAD unwrap--> master key
 master --HKDF--> header configuration key
 master --HKDF--> inode wrapping key --AEAD unwrap--> inode key
 inode key --HKDF--> inode body key
-inode key --HKDF--> chunk data key
+inode key --HKDF--> metadata-page key
+inode body --contains--> random data key + stable data ID
+data key --HKDF--> data-record key
 inode key --HKDF--> file-index naming key
 ```
 
 HKDF-SHA256 is fixed by the format, not password-selectable. Salt is the
 16-byte filesystem ID. Info labels, without terminating NUL, are:
 `CoCryptFS/v1/header-config`, `CoCryptFS/v1/inode-wrapping`,
-`CoCryptFS/v1/inode-body`, `CoCryptFS/v1/data-chunk`, `CoCryptFS/v1/file-index-name`.
-Purpose separation does not add stored per-object keys. The independent random
-inode naming key lives in the protected header; the independent random chunk
-naming key lives inside a file's encrypted inode. Master and inode keys are random
+`CoCryptFS/v1/inode-body`, `CoCryptFS/v1/data-chunk` (metadata pages),
+`CoCryptFS/v1/data-record` (file records), `CoCryptFS/v1/file-index-name`.
+The [snapshot catalog](offline-snapshots.md) uses the separate master-derived
+`CoCryptFS/v1/snapshot-catalog` key and authenticates its actual object location.
+Regular-file data keys are stored only in encrypted inode bodies. COW clones
+copy their data context while receiving new inode keys; no additional key wrapper
+is stored beside a record. The independent random inode naming key lives in the
+protected header. File-index page naming uses the inode-derived key above;
+file data packs use random UUIDs. Master, inode and file data keys are random
 32-byte values. IDs and nonces use OS randomness. Key wrappers and decrypted
-serialized buffers are zeroized on drop; naming keys redact Debug and zeroize on
-drop. Decoded plaintext inode content belongs to the caller and is not
+serialized buffers are zeroized on drop; naming keys and file data contexts
+redact Debug and zeroize on drop. Decoded plaintext inode content belongs to the caller and is not
 implicitly wiped. Rust cannot guarantee removal of every compiler/register copy.
 
 ## Object naming
@@ -59,13 +66,17 @@ implicitly wiped. Rust cannot guarantee removal of every compiler/register copy.
 Exact HMAC message inputs, concatenated as bytes:
 
 - inode: `b"CoCryptFS/inode-name/v1\0" || filesystem_id[16] || inode_id[16]`
-- chunk: `b"CoCryptFS/chunk-name/v1\0" || filesystem_id[16] || allocation_id[16] || index:u64LE`
+- metadata chunk: `b"CoCryptFS/chunk-name/v1\0" || filesystem_id[16] || allocation_id[16] || index:u64LE`
 
 Output: full 32-byte digest rendered as 64 lowercase hex characters, without
 an inode/chunk type prefix. Inputs after the domain have fixed widths. The S3
 prefix, if any, is applied by the caller; AAD must bind the full actual S3 key.
 HMAC is deterministic, so access repetition, timing and object sizes remain
 visible. Naming secrecy is not an access-pattern hiding system.
+
+File data uses `packs/<32 lowercase UUID hex digits>` instead of keyed names.
+Each independently encrypted record includes its fresh nonce in the record header;
+its AAD binds the stable data ID and physical offset as described in [data packs](data-packs.md).
 
 ## Tests and boundaries
 
@@ -81,7 +92,7 @@ publishes one ETag CAS. It does not revoke cached headers/master keys. Other
 keyslots are preserved. `add-key` and `remove-key` reseal the same authenticated
 header and use the same exact-CAS policy; see [key management](key-management.md). There is no master-key rotation, key revocation,
 authenticated sharing grant, rollback protection, multi-object directory
-transaction or orphan/inode sweep yet. The experimental
+transaction yet. Orphan reclamation requires exclusive [offline GC](garbage-collection.md). The experimental
 [S3/FUSE pipeline](s3-fuse.md) now uses these helpers for object storage.
 Password/KEK changes can rewrap the master key without rewriting file chunks.
 Changing an inode's body/chunk encryption profile requires rewriting chunks that
@@ -95,3 +106,9 @@ remain referenced. Public algorithm descriptors must be authenticated through AA
 - [HKDF RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html)
 - [HMAC test vectors RFC 4231](https://www.rfc-editor.org/rfc/rfc4231.html)
 - [AES-GCM-SIV RFC 8452](https://www.rfc-editor.org/rfc/rfc8452.html)
+
+File data in inode v10 uses [UUID packs](data-packs.md). Each record retains its
+independent data key and stores a fresh nonce in the record header. Record AAD
+binds the stable data ID and physical pack offset, excluding the inode ID.
+The record AAD schema is 2; file and metadata-page HKDF labels are distinct. Metadata pages retain
+the data-chunk v2 AAD; data records use a distinct `CoCryptFS/pack-record\0` domain.

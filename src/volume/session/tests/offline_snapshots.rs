@@ -1,0 +1,464 @@
+use super::*;
+use crate::volume::{GcOptions, SnapshotOptions, SnapshotView};
+
+fn offline() -> SnapshotOptions {
+    SnapshotOptions {
+        offline: true,
+        ..Default::default()
+    }
+}
+async fn volume(server: &Server, suite: u16) -> Arc<Volume> {
+    let mut v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"snapshots",
+        128 * 1024,
+        2,
+    )
+    .await
+    .unwrap();
+    Arc::get_mut(&mut v).unwrap().suite = encryption::algorithm(suite).unwrap();
+    v
+}
+async fn read(view: &SnapshotView, server: &Server, id: [u8; 16], size: usize) -> Vec<u8> {
+    view.file(view.load(id).await.unwrap(), &server.cache)
+        .unwrap()
+        .read(0, size)
+        .await
+        .unwrap()
+}
+async fn sweep(v: &Volume) -> crate::volume::GcReport {
+    v.collect_garbage(GcOptions {
+        delete: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn saved_data_survives_live_overwrite_unlink_gc_and_reopen_for_both_suites() {
+    for suite in [encryption::XCHACHA20_POLY1305, encryption::AES256_GCM_SIV] {
+        let server = Server::new();
+        let v = volume(&server, suite).await;
+        let loaded = v.create(v.root, "file", FILE).await.unwrap();
+        let id = loaded.body.id;
+        let mut f = v.file(loaded, &server.cache).unwrap();
+        let bytes: Vec<_> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        f.write(0, &bytes).await.unwrap();
+        f.commit().await.unwrap();
+        drop(f);
+        v.link(id, v.root, "alias").await.unwrap();
+        let before = v.load(id).await.unwrap();
+        let gets = server.state.pack_get_bytes.load(Ordering::SeqCst);
+        let puts = server.state.pack_puts.load(Ordering::SeqCst);
+        let info = v.create_snapshot("before", offline()).await.unwrap();
+        assert_eq!(info.inodes, 2);
+        assert_eq!(info.logical_bytes, bytes.len() as u64);
+        assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), gets);
+        assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts);
+        let view = v.open_snapshot(info.id).await.unwrap();
+        let saved = view.load(id).await.unwrap();
+        assert_ne!(saved.key.0, before.key.0);
+        assert_eq!(saved.body, before.body);
+        assert_eq!(
+            view.lookup(view.root(), "alias").await.unwrap().unwrap().id,
+            id
+        );
+        assert_eq!(read(&view, &server, id, bytes.len()).await, bytes);
+        let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+        f.write(0, &vec![99; bytes.len()]).await.unwrap();
+        f.commit().await.unwrap();
+        drop(f);
+        v.unlink(v.root, "file").await.unwrap();
+        v.unlink(v.root, "alias").await.unwrap();
+        drop(view);
+        let report = sweep(&v).await;
+        assert_eq!(report.snapshots, 1);
+        assert_eq!(report.snapshot_inodes, 2);
+        assert_eq!(report.live_inodes, 1);
+        assert_eq!(report.logical_file_bytes, 0);
+        let reopened = Volume::open(
+            Connection::test_client(&server.endpoint),
+            "unit/".into(),
+            b"snapshots",
+            None,
+            128 * 1024,
+            2,
+        )
+        .await
+        .unwrap();
+        let view = reopened.open_snapshot(info.id).await.unwrap();
+        assert_eq!(read(&view, &server, id, bytes.len()).await, bytes);
+        drop(view);
+        reopened.delete_snapshot(info.id, offline()).await.unwrap();
+        assert!(reopened.list_snapshots().await.unwrap().is_empty());
+        let report = sweep(&reopened).await;
+        assert_eq!(report.snapshots, 0);
+        assert!(report.deleted_objects > 0);
+        assert!(
+            !server
+                .state
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|k| k.starts_with("unit/packs/"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_preserves_metadata_hardlinks_symlinks_and_sparse_files_with_fresh_ids() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let dir = v.create(v.root, "dir", inode::DIRECTORY).await.unwrap();
+    let file = v
+        .create_with_metadata(
+            dir.body.id,
+            "file",
+            FILE,
+            crate::format::metadata::Metadata::new(123, 456, 0o640),
+        )
+        .await
+        .unwrap();
+    let id = file.body.id;
+    let mut f = v.file(file, &server.cache).unwrap();
+    f.write(0, b"head").await.unwrap();
+    f.resize(1_000_000).unwrap();
+    f.write(999_996, b"tail").await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    v.link(id, v.root, "alias").await.unwrap();
+    v.symlink(v.root, "link", b"dir/file", Default::default())
+        .await
+        .unwrap();
+    let original = v.load(id).await.unwrap();
+    let info = v.create_snapshot("saved", offline()).await.unwrap();
+    let puts = server.state.pack_puts.load(Ordering::SeqCst);
+    let gets = server.state.pack_get_bytes.load(Ordering::SeqCst);
+    let restored = v
+        .restore_snapshot(info.id, v.root, "restored", offline())
+        .await
+        .unwrap();
+    assert_ne!(restored.body.id, v.root);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), puts);
+    assert_eq!(server.state.pack_get_bytes.load(Ordering::SeqCst), gets);
+    let restored_dir = v.lookup(restored.body.id, "dir").await.unwrap().unwrap();
+    let restored_file = v.lookup(restored_dir.id, "file").await.unwrap().unwrap();
+    let alias = v.lookup(restored.body.id, "alias").await.unwrap().unwrap();
+    assert_eq!(alias.id, restored_file.id);
+    assert_ne!(alias.id, id);
+    let copy = v.load(alias.id).await.unwrap();
+    assert_eq!(copy.body.metadata, original.body.metadata);
+    assert_eq!(copy.body.data, original.body.data);
+    assert_eq!(copy.body.nlink, 2);
+    let link = v.lookup(restored.body.id, "link").await.unwrap().unwrap();
+    assert_eq!(v.readlink(link.id).await.unwrap(), b"dir/file");
+    let mut f = v.file(copy, &server.cache).unwrap();
+    assert_eq!(f.read(0, 8).await.unwrap(), b"head\0\0\0\0");
+    assert_eq!(f.read(999_992, 8).await.unwrap(), b"\0\0\0\0tail");
+    f.write(0, b"copy").await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let view = v.open_snapshot(info.id).await.unwrap();
+    assert_eq!(read(&view, &server, id, 4).await, b"head");
+    assert!(matches!(
+        v.restore_snapshot(info.id, v.root, "restored", offline())
+            .await,
+        Err(Error::Exists)
+    ));
+    drop(view);
+    v.delete_snapshot(info.id, offline()).await.unwrap();
+    sweep(&v).await;
+    let mut f = v
+        .file(v.load(alias.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(f.read(0, 4).await.unwrap(), b"copy");
+}
+
+#[tokio::test]
+async fn indexed_file_and_directory_pages_remain_private_and_readable_after_source_retirement() {
+    let server = Server::new();
+    let (v, id) = super::scaling::large(&server).await;
+    let mut root = v.load(v.root).await.unwrap();
+    let entries: Vec<_> = (0..1100)
+        .map(|i| crate::format::directory::Entry {
+            name: format!("alias-{i:04}"),
+            id,
+            kind: FILE,
+        })
+        .collect();
+    root.body.content = v
+        .build_directory(&root, &crate::format::directory::Directory { entries })
+        .await
+        .unwrap();
+    root.body.generation += 1;
+    v.publish(&root, &root.body, Some(&root.etag))
+        .await
+        .unwrap();
+    let info = v.create_snapshot("indexed", offline()).await.unwrap();
+    let view = v.open_snapshot(info.id).await.unwrap();
+    assert_eq!(view.list(view.root()).await.unwrap().len(), 1100);
+    let mut f = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
+    f.write(128 * 2500, b"changed").await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    // Retire original directory pages, dropping every original reference in one CAS.
+    root = v.load(v.root).await.unwrap();
+    let (content, retired) = v
+        .prepare_directory(&root, &crate::format::directory::Directory::default())
+        .await
+        .unwrap();
+    root.body.content = content;
+    root.body.generation += 1;
+    v.publish(&root, &root.body, Some(&root.etag))
+        .await
+        .unwrap();
+    v.delete_objects(retired).await;
+    drop(view);
+    sweep(&v).await;
+    let view = v.open_snapshot(info.id).await.unwrap();
+    let expected: Vec<_> = (0..5000).flat_map(|i| vec![(i % 251) as u8; 128]).collect();
+    assert_eq!(read(&view, &server, id, expected.len()).await, expected);
+    assert_eq!(view.list(view.root()).await.unwrap().len(), 1100);
+}
+
+#[tokio::test]
+async fn offline_assertions_and_limits_reject_before_mutation() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let objects = server.state.objects.lock().unwrap().clone();
+    assert!(
+        v.create_snapshot("saved", SnapshotOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        v.delete_snapshot([1; 16], SnapshotOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        v.restore_snapshot([1; 16], v.root, "copy", SnapshotOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(v.create_snapshot("bad/name", offline()).await.is_err());
+    assert!(
+        v.create_snapshot(
+            "limited",
+            SnapshotOptions {
+                offline: true,
+                max_objects: 1
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(*server.state.objects.lock().unwrap(), objects);
+    let info = v.create_snapshot("saved", offline()).await.unwrap();
+    assert!(matches!(
+        v.create_snapshot("saved", offline()).await,
+        Err(Error::Exists)
+    ));
+    assert_eq!(v.list_snapshots().await.unwrap(), [info]);
+}
+
+#[tokio::test]
+async fn failed_catalog_publication_leaves_only_collectable_orphans() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    *server.state.deny_put_once.lock().unwrap() = Some((v.snapshot_catalog_name(), 1));
+    assert!(v.create_snapshot("failed", offline()).await.is_err());
+    assert!(v.list_snapshots().await.unwrap().is_empty());
+    assert!(
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with("unit/snapshots/") && !k.ends_with("catalog"))
+    );
+    let report = sweep(&v).await;
+    assert!(report.deleted_objects > 0);
+    assert!(
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&v.snapshot_catalog_name())
+    );
+    assert_eq!(report.snapshots, 0);
+}
+
+#[tokio::test]
+async fn failed_restore_entry_publication_keeps_snapshot_and_current_namespace() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let info = v.create_snapshot("saved", offline()).await.unwrap();
+    *server.state.deny_put_once.lock().unwrap() = Some((v.inode_name(&v.root).unwrap(), 1));
+    assert!(
+        v.restore_snapshot(info.id, v.root, "failed", offline())
+            .await
+            .is_err()
+    );
+    assert!(v.lookup(v.root, "failed").await.unwrap().is_none());
+    assert_eq!(v.list_snapshots().await.unwrap(), [info]);
+    assert!(sweep(&v).await.deleted_objects > 0);
+}
+
+#[tokio::test]
+async fn missing_or_corrupt_catalog_and_missing_snapshot_inode_abort_gc_before_deletes() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let info = v.create_snapshot("saved", offline()).await.unwrap();
+    let key = v.snapshot_catalog_name();
+    let catalog = server.state.objects.lock().unwrap().remove(&key).unwrap();
+    let deletes = server.state.delete_started.load(Ordering::SeqCst);
+    assert!(
+        v.collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    assert!(v.list_snapshots().await.is_err());
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .insert(key.clone(), (vec![0; 20], catalog.1.clone()));
+    assert!(
+        v.collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    server.state.objects.lock().unwrap().insert(key, catalog);
+    let view = v.snapshot_volume(&info);
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .remove(&view.inode_name(&view.root).unwrap());
+    assert!(
+        v.collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(server.state.delete_started.load(Ordering::SeqCst), deletes);
+}
+
+#[tokio::test]
+async fn catalog_ciphertext_cannot_be_moved_to_another_volume_or_prefix() {
+    let server = Server::new();
+    let a = volume(&server, 1).await;
+    let b = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "other/".into(),
+        b"snapshots",
+        128 * 1024,
+        2,
+    )
+    .await
+    .unwrap();
+    let data = server.state.objects.lock().unwrap()[&a.snapshot_catalog_name()].clone();
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .insert(b.snapshot_catalog_name(), data);
+    assert!(b.list_snapshots().await.is_err());
+}
+
+#[tokio::test]
+async fn concurrent_catalog_publishers_never_silently_drop_a_successful_snapshot() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let (a, b) = tokio::join!(
+        v.create_snapshot("a", offline()),
+        v.create_snapshot("b", offline())
+    );
+    let snapshots = v.list_snapshots().await.unwrap();
+    assert_eq!(
+        snapshots.len(),
+        usize::from(a.is_ok()) + usize::from(b.is_ok())
+    );
+    for info in [a, b].into_iter().flatten() {
+        assert!(snapshots.contains(&info));
+    }
+    assert!(!snapshots.is_empty());
+}
+
+#[tokio::test]
+async fn empty_inline_and_large_all_hole_files_keep_their_saved_representations() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let empty = v.create(v.root, "empty", FILE).await.unwrap();
+    let inline = v.create(v.root, "inline", FILE).await.unwrap();
+    let inline_id = inline.body.id;
+    let mut f = v.file(inline, &server.cache).unwrap();
+    f.write(0, b"saved inline").await.unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let sparse = v.create(v.root, "sparse", FILE).await.unwrap();
+    let sparse_id = sparse.body.id;
+    let mut f = v.file(sparse, &server.cache).unwrap();
+    f.resize(1 << 40).unwrap();
+    f.commit().await.unwrap();
+    drop(f);
+    let info = v
+        .create_snapshot("small-and-sparse", offline())
+        .await
+        .unwrap();
+    let view = v.open_snapshot(info.id).await.unwrap();
+    assert_eq!(read(&view, &server, empty.body.id, 10).await, b"");
+    assert_eq!(read(&view, &server, inline_id, 100).await, b"saved inline");
+    assert!(matches!(
+        view.load(inline_id).await.unwrap().body.content,
+        InodeContent::Inline(_)
+    ));
+    let mut f = view
+        .file(view.load(sparse_id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(f.size(), 1 << 40);
+    assert_eq!(f.read((1 << 40) - 10, 10).await.unwrap(), vec![0; 10]);
+    assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_etag_change_during_copy_prevents_snapshot_publication() {
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+    let started = server.state.started.load(Ordering::SeqCst);
+    *server.state.block.lock().unwrap() = true;
+    let writer = v.clone();
+    let task = tokio::spawn(async move { writer.create_snapshot("raced", offline()).await });
+    wait_for(|| server.state.started.load(Ordering::SeqCst) > started).await;
+    // Deliberately violate offline operation after scanning but during metadata
+    // upload. Even equal contents with a changed ETag must abort this capture.
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .get_mut(&v.inode_name(&v.root).unwrap())
+        .unwrap()
+        .1 = "\"changed-during-copy\"".into();
+    server.release();
+    assert!(matches!(task.await.unwrap(), Err(Error::Conflict)));
+    assert!(v.list_snapshots().await.unwrap().is_empty());
+    assert!(sweep(&v).await.deleted_objects > 0);
+}

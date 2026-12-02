@@ -13,9 +13,9 @@ The [namespace/sparse validation](docs/benchmarks/namespace-2026-11-26.md) recor
 the current policies, three-client checks and a new 10 GiB run.
 Disjoint cross-client writes merge and cross-client append uses first-CAS-wins.
 Local handles share one inode working state/spool per mount; independent opens
-and hard links observe local writes and resize before fsync. Successful inode CAS
-commits delete excluded chunks; readers refresh from the latest inode on a chunk
-404. Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics and
+and hard links observe local writes and resize before fsync. File data uses shared
+UUID packs with independent encrypted records; data reclamation requires offline
+GC. New clean opens validate the latest inode. Numeric uid/gid/mode/timestamps are persisted. Full POSIX semantics and
 online orphan/inode reclamation remain future work. Offline inspection and
 collection use [gc](docs/garbage-collection.md). See the [policy contract](docs/concurrency-and-metadata.md).
 Large directories promote to an [encrypted B+tree](docs/directory-index.md), with
@@ -136,9 +136,16 @@ compatibility requires running `s3 check` with that provider's endpoint and cred
 
 - [Header v4](docs/header-format.md): password keyslots, protected root inode ID
   and filesystem-wide inode naming configuration.
-- [Inode v8/chunk v2](docs/object-format.md): wrapped per-inode key, common inode/chunk
-  encryption profile, inline data or partial-object slice extents. Chunk bytes contain
-  only nonce and ciphertext/tag; names derive from allocation ID and chunk index.
+- [Inode v10/UUID data packs](docs/object-format.md): wrapped per-inode key, common
+  inode/data encryption profile, inline data or partial-record slice extents.
+  UUID-named packs contain independent nonce/ciphertext/tag records; private
+  metadata pages retain keyed allocation/index names.
+- [UUID data packs](docs/data-packs.md): shared immutable packs, record-local range
+  reads and volume-wide GC.
+- [Whole-file COW clones](docs/copy-on-write.md): independent inode keys with shared
+  data IDs/keys and immutable records; `clone SOURCE DESTINATION` in one volume.
+- [Offline snapshots](docs/offline-snapshots.md): read-only metadata copies, shared
+  data packs, catalog-based GC retention and restoration into a new directory.
 - [Crypto profiles and key hierarchy](docs/crypto.md): XChaCha20-Poly1305,
   AES-256-GCM-SIV, Argon2id, HKDF-SHA256, HMAC-SHA256; explicit stable algorithm IDs.
 
@@ -151,7 +158,7 @@ rotation and revocation remain future work. The cryptographic integration has
 not received a security audit.
 
 This project is in development; backward format compatibility is not required.
-Inode v8 replaces whole-chunk runs with slice extents and rejects v7 volumes.
+Inode v10 separates file data IDs/keys from inode identity for COW clones and rejects v1–v9 volumes.
 Recreate disposable test volumes or export with the old client before upgrading.
 See the [object format](docs/object-format.md) and [file index](docs/file-index.md).
 
@@ -222,6 +229,8 @@ disk I/O. Results measure CPU/allocation costs, not NAS throughput.
 - Client-side encryption of object names and contents.
 
 Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemented.
+Whole-file [COW clones](docs/copy-on-write.md) use `cocryptfs clone SOURCE DESTINATION`
+within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename is destination-first rather than atomic across directories.
 Master-key lifecycle workflows and online orphan/inode reclamation remain separate work. Interrupted
 namespace operations are intentionally not recovered.

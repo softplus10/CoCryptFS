@@ -61,19 +61,7 @@ async fn indexed_directory_uses_bounded_lookup_and_cow_path_splits() {
     assert_eq!(v.lookup(v.root, &added.name).await.unwrap(), Some(added));
     assert_eq!(v.list(v.root).await.unwrap().len(), 4101);
     let objects = server.state.objects.lock().unwrap();
-    let old_root_name = v
-        .chunk_name(
-            &v.names,
-            &Piece {
-                offset: 0,
-                len: root.child.page.len,
-                allocation: root.child.page.id,
-                index: 0,
-                chunk_offset: 0,
-                chunk_len: root.child.page.len,
-            },
-        )
-        .unwrap();
+    let old_root_name = v.chunk_name(&v.names, &root.child.page.id, 0).unwrap();
     assert!(!objects.contains_key(&old_root_name));
 }
 

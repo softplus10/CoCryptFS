@@ -1,5 +1,5 @@
 //! Immutable directory B+tree pages; only the directory inode CAS publishes them.
-use super::{Error, Loaded, Piece, Result, Volume};
+use super::{Error, Loaded, Result, Volume};
 use crate::{
     crypto::{self, objects},
     format::{
@@ -44,18 +44,9 @@ fn edit(
 }
 impl Volume {
     fn page_name(&self, page: &PageRef) -> Result<String> {
-        self.chunk_name(
-            &self.names,
-            &Piece {
-                offset: 0,
-                len: page.len,
-                allocation: page.id,
-                index: 0,
-                chunk_offset: 0,
-                chunk_len: page.len,
-            },
-        )
+        self.chunk_name(&self.names, &page.id, 0)
     }
+
     async fn read_page(&self, loaded: &Loaded, child: &Child, height: u8) -> Result<Page> {
         let name = self.page_name(&child.page)?;
         let bytes = self
@@ -207,7 +198,7 @@ impl Volume {
         let (_, retired) = self.directory_pages(loaded).await?;
         Ok((self.build_directory(loaded, directory).await?, retired))
     }
-    async fn build_directory(
+    pub(super) async fn build_directory(
         &self,
         loaded: &Loaded,
         directory: &Directory,

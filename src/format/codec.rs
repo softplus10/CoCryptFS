@@ -15,7 +15,7 @@ pub(super) fn frame<T: Serialize>(
     limit: usize,
     value: &T,
 ) -> Result<Vec<u8>> {
-    let body = encode_value(value, limit.saturating_sub(PREFIX_SIZE))?;
+    let body = zeroize::Zeroizing::new(encode_value(value, limit.saturating_sub(PREFIX_SIZE))?);
     let len = u32::try_from(body.len()).map_err(|_| FormatError::TooLarge)?;
     let mut out = Vec::with_capacity(PREFIX_SIZE + body.len());
     out.extend_from_slice(magic);
@@ -65,7 +65,7 @@ pub(super) fn decode_value<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Res
     if !rest.is_empty() {
         return Err(FormatError::Invalid("trailing Postcard bytes"));
     }
-    if encode_value(&value, bytes.len())? != bytes {
+    if zeroize::Zeroizing::new(encode_value(&value, bytes.len())?).as_slice() != bytes {
         return Err(FormatError::Invalid("noncanonical Postcard encoding"));
     }
     Ok(value)

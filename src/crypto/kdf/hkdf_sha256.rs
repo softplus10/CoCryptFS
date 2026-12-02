@@ -7,6 +7,8 @@ pub enum Purpose {
     InodeWrapping,
     InodeBody,
     DataChunk,
+    DataRecord,
+    SnapshotCatalog,
     FileIndexNaming,
 }
 impl Purpose {
@@ -16,6 +18,8 @@ impl Purpose {
             Self::InodeWrapping => b"CoCryptFS/v1/inode-wrapping",
             Self::InodeBody => b"CoCryptFS/v1/inode-body",
             Self::DataChunk => b"CoCryptFS/v1/data-chunk",
+            Self::DataRecord => b"CoCryptFS/v1/data-record",
+            Self::SnapshotCatalog => b"CoCryptFS/v1/snapshot-catalog",
             Self::FileIndexNaming => b"CoCryptFS/v1/file-index-name",
         }
     }

@@ -1,7 +1,9 @@
-# Inode v8 and data-chunk v2 formats
+# Inode v10 and data-chunk v2 formats
 
-Experimental; inode v1–v7 are rejected. Inode v8 replaces whole-chunk runs with partial-object slice extents, retaining encrypted file extent/version trees, sparse holes,
-link counts, symbolic links, directory leases and numeric POSIX metadata. Header remains v4.
+Experimental; inode v1–v9 are rejected. Inode v10 adds an independent data ID/key
+for whole-file COW clones, retaining UUID packs, authenticated slice extents,
+encrypted file extent/version trees, sparse holes, link counts, symbolic links,
+directory leases and numeric POSIX metadata. Header remains v4.
 Code lives in `src/format/{header,inode,data_chunk}.rs`. The experimental
 [S3/FUSE layer](s3-fuse.md) implements inline directory entries and conditional
 object publication and basic POSIX metadata. Multi-object transactions remain deferred.
@@ -9,7 +11,7 @@ object publication and basic POSIX metadata. Multi-object transactions remain de
 ## Inode envelope
 
 `COCFSINO` + the 16-byte framing convention in [header format](header-format.md),
-version 8, followed by canonical Postcard:
+version 10, followed by canonical Postcard:
 
 ```
 InodeObject {
@@ -20,15 +22,18 @@ InodeObject {
 ```
 
 The random 32-byte inode key is wrapped using a master-key-derived wrapping key.
-Distinct body and chunk keys are derived from that inode key using HKDF. Wrapping
+Distinct body and metadata-page keys are derived from that inode key using HKDF.
+Regular files store a separate random data key and data ID inside the encrypted
+body. Data-record keys derive from that data key, never the inode key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `COCFSINB` frame, version 8:
+Decrypted body has its own `COCFSINB` frame, version 10:
 
 ```
 InodeBody {
   id: [u8;16], kind:u8, generation:u64,
+  data: Option<DataContext>,         // Some for regular files, None otherwise
   content: InodeContent,
   metadata: Metadata,
   lease: Option<DirectoryLease>,
@@ -36,17 +41,17 @@ InodeBody {
   mutations:Vec<Mutation>,
   extensions: Vec<Extension>,
 }
+DataContext { id:[u8;16], key:[u8;32] }
 DirectoryLease { owner:[u8;16], expires_at:Timestamp }
 Mutation { generation:u64, size_changed:bool, attribute_fields:u8, ranges:Vec<(u64,u64)> }
 InodeContent = Inline(Vec<u8>) | Chunks(ChunkedContent) | Indexed(FileRoot)
 ChunkedContent {
-  naming: NamingConfig,             // per-file secret, not the global naming key
   size:u64,
   extents:Vec<ChunkSlice>,
 }
 ChunkSlice {
   offset:u64, len:u32,               // logical file range
-  allocation:[u8;16], index:u64,     // physical object identity
+  object:[u8;16], record_offset:u32, // pack UUID and record byte position
   chunk_offset:u32, chunk_len:u32,   // source offset and complete plaintext length
 }
 ```
@@ -59,8 +64,9 @@ Extents are ordered and nonoverlapping, within the authenticated file size.
 Gaps read as sparse zeroes and require no objects or hole descriptors. Empty files
 use Inline([]); a large all-hole file has an empty extent list. Each slice must
 fit its source object (`chunk_offset + len <= chunk_len`); references to the same
-physical object must agree on `chunk_len`. Naming inputs are allocation ID and
-chunk index, independent of logical position and inode generation.
+record must agree on `chunk_len`. A UUID pack can contain independently encrypted
+records from several inodes. Nonces live in record headers; inode extents contain
+no nonce. See [UUID data packs](data-packs.md) for AAD, range reads and GC.
 
 Flat representation limits: inode frame <=1 MiB, inline <=64 KiB, at most 4,096
 extents, logical size <=i64::MAX. A physical chunk has 1 byte through 64 MiB
@@ -69,25 +75,18 @@ default and never pads smaller writes. Publication promotes files to the
 [file index](file-index.md) before the flat limits are reached. Object extensions
 have at most 4,096 bytes each and otherwise follow the header extension rules.
 
-For an 8 MiB object A with a 4 KiB overwrite at 1 MiB, the next inode contains:
+For an 8 MiB record A with a 4 KiB overwrite at 1 MiB, the next inode contains
+A's unchanged prefix, a new 4 KiB record B, and A's unchanged suffix. Only B uploads;
+writing this patch requires no GET of A. Multiple disjoint dirty ranges can become
+independent records in one UUID pack. Concurrent inodes can share a pack as well.
+Packs upload before inode If-Match publication. Runtime commits retain all data
+packs; only exclusive volume-wide offline GC can prove a pack has no remaining
+references. Automatic data compaction is not performed on fsync.
 
-```text
-file [0, 1 MiB)              -> A [0, 1 MiB)
-file [1 MiB, 1 MiB + 4 KiB)  -> B [0, 4 KiB)       # new object
-file [1 MiB + 4 KiB, 8 MiB)  -> A [1 MiB + 4 KiB, 8 MiB)
-```
-
-Only B uploads; writing this patch requires no GET of A. New data uploads before
-the inode's If-Match CAS. A remains live until its final reference disappears.
-Adjacent slices of the same physical object with contiguous source offsets are
-merged. Automatic data compaction is not performed on fsync. Slice fragmentation
-and small-object request counts remain separate tradeoffs.
-
-AEAD authenticates complete objects: a cold read still downloads/decrypts all of
-A before selecting bytes. A read request groups slices by physical object and
-fetches each once. Flat reads cache all mapped slices of a fetched object; indexed
-reads group the references found in visited leaves. Separate cold index paths can
-therefore fetch a shared object again. This is not authenticated S3 Range reading.
+AEAD authenticates complete records. A cold read downloads a record's complete
+nonce/ciphertext/tag range, then selects its logical slice. It does not require the
+other records in that pack. Source records can still be larger than the requested
+logical range. Adjacent slices of one record with contiguous source offsets merge.
 
 ## Complete object hierarchy
 
@@ -95,48 +94,50 @@ therefore fetch a shared object again. This is not authenticated S3 Range readin
 Volume header (v4)
 ├── filesystem_id, keyslots -> master key
 └── encrypted config -> root_inode, global naming config
-    └── inode object (v8; ETag CAS)
+    └── inode object (v10; ETag CAS)
         ├── wrapped_inode_key
         ├── protected (encrypted InodeBody)
         │   ├── id, kind, generation
+        │   ├── data?: independent data ID/key (retained by COW clones)
         │   ├── metadata: uid, gid, mode, atime, mtime, ctime, created
         │   ├── lease?, deleted, nlink
         │   ├── mutations: generation, size_changed, attribute_fields, ranges
         │   ├── content
         │   │   ├── Inline: bytes (small file / directory payload / symlink)
-        │   │   ├── Chunks: naming, size, ordered ChunkSlice[]
+        │   │   ├── Chunks: size, ordered ChunkSlice[]
         │   │   └── Indexed: FileRoot
-        │   │       ├── size, allocated, naming, inline
+        │   │       ├── size, allocated, inline
         │   │       ├── extents root -> COW branch/leaf pages -> slice records
         │   │       └── versions root + flags -> mutation generations
         │   └── extensions
         └── extensions
 
-Data object: nonce | ciphertext | tag
+Data pack: independently encrypted records, each nonce | ciphertext | tag
 Directory payload: name -> child inode id/kind (inline or directory index)
 ```
 
-The volume header and directory payload schemas are unchanged. Inode v7 and
-file-index page v1 are rejected; development volumes must be recreated or exported
+The volume header and directory payload schemas are unchanged. Inode v1–v9 and
+file-index page v2 are rejected; development volumes must be recreated or exported
 using their old client. There is no compatibility reader or automatic migration.
 
-## Compact data chunks
+## Compact records and metadata chunks
 
 ```
 nonce | ciphertext | tag
 ```
 
 There is **no magic, frame, version, algorithm descriptor, or extension array in
-chunk bytes**. The authenticated inode envelope supplies the suite, and its body
+a record frame**. File records use the AAD described in [data packs](data-packs.md).
+Metadata page chunks retain the original data-chunk v2 AAD below. The authenticated inode envelope supplies the suite, and its body
 supplies the expected plaintext length. This context is mandatory for parsing.
 XChaCha20-Poly1305 overhead is 24+16=40 bytes, AES-256-GCM-SIV overhead is 12+16=28.
 Chunks are borrowed slices when parsed; authentication produces owned plaintext.
 
 All chunks referenced by an inode use its common encryption profile. Changing
 that profile requires rewriting the referenced chunks. Each encryption uses a
-fresh OS-generated nonce. Nonce/tag bytes are per object; profile parameters are
+fresh OS-generated nonce. Nonce/tag bytes are per record; profile parameters are
 fixed per inode. Shared recipients need the inode location, inode key, filesystem
-ID and expected inode ID; the encrypted inode gives them chunk naming information.
+ID and expected inode ID; the encrypted inode gives them UUID pack and record references.
 No sharing service or grant serialization is implemented.
 
 ## Authentication context
@@ -145,14 +146,17 @@ AAD is raw domain then canonical Postcard tuple. Version is u16; expected chunk
 plaintext length is u32. `metadata` in these contexts excludes the region's own
 ciphertext. Every context binds the trusted filesystem ID and exact S3 key.
 
-- `CoCryptFS/inode-key\0`: `(7, fs_id, object_key,
+- `CoCryptFS/inode-key\0`: `(10, fs_id, object_key,
   (wrapping_algorithm, wrapping_nonce, extensions))`.
-- `CoCryptFS/inode-body\0`: `(7, fs_id, object_key,
+- `CoCryptFS/inode-body\0`: `(10, fs_id, object_key,
   (full_wrapped_key_region, body_algorithm, body_nonce, extensions))`.
+- `CoCryptFS/pack-record\0`: `(2, fs_id, object_key,
+  (data_id, record_offset, common_algorithm, record_nonce, plaintext_length))`.
 - `CoCryptFS/data-chunk\0`: `(2, fs_id, object_key,
   (common_algorithm, chunk_nonce, expected_plaintext_length))`.
 
-Chunk AAD excludes logical file offset/generation to allow immutable reuse.
+Record AAD uses the stable data ID, excluding inode ID and logical file
+offset/generation to allow immutable reuse.
 AEAD prevents swapping locations or metadata, but does not prevent replay of an
 entire old, valid inode/header. Generation alone does not solve rollback.
 

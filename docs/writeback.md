@@ -3,7 +3,7 @@
 This document fixes the current write/fsync/append/error/close contract. The selected [concurrency and metadata policies](concurrency-and-metadata.md)
 extend this contract. Namespace transactions remain separate work; orphan/inode
 sweeping is provided by the [offline collector](garbage-collection.md).
-Inode v8 stores ownership, permissions and timestamps.
+Inode v10 stores ownership, permissions and timestamps.
 
 ## write
 
@@ -19,8 +19,10 @@ upload task, so a later overwrite cannot mutate bytes already being encrypted or
 sent. An overwrite clips or splits the snapshot references; untouched slices remain
 reusable, including when the upload is still in flight. An object with no remaining
 references can remain orphaned if it was never committed. Existing-region overwrites remain
-buffered until fsync; only changed bytes become new objects, with unaffected
-slices preserved in the next inode.
+buffered until fsync; only changed bytes become new encrypted records, with
+unaffected slices preserved in the next inode. A volume-local writer packs dirty
+records together, including concurrent submissions from different inodes. See
+[UUID data packs](data-packs.md) for the coalescing window and per-record format.
 
 The spool retains accepted uncommitted bytes locally. Managed
 [resource budgets](resources-and-usage.md) bound resident spool ranges and buffers.
@@ -68,19 +70,18 @@ local tests cannot establish a remote provider's storage durability guarantees.
 
 ## Retired chunks and stale sessions
 
-After a successful inode CAS, compare the exact CAS predecessor's chunk object
-names with the new inode's names and delete only the excluded objects. Cleanup
-uses bounded parallel S3 DELETE requests. Failures are logged and do not turn a
-successful publication into a failed fsync. A crash before cleanup can leak
-objects; there is no cleanup journal or recovery worker. Uploaded but never
-committed chunks and unlinked inodes are not swept by this mechanism.
+Data packs may be referenced by multiple inodes. Runtime commits never delete
+them, even when the committing inode no longer references any record in a pack.
+Exclusive offline GC walks all reachable inodes and reclaims only packs with no
+live references. Uploaded but never committed packs also require offline GC.
+Dead records within a live pack remain stored until future compaction.
 
-Chunk names are never reused. A stale writer must rebase on the latest inode
+Pack UUIDs are never reused. A stale writer must rebase on the latest inode
 after a failed CAS; it cannot restore references from its old baseline. Mutation
-history detects overlaps and ABA without fetching retired data. Rebased commits
-retire references from their actual CAS predecessor, not their initial snapshot.
+history detects overlaps and ABA without fetching old data. Private file-index
+pages excluded by the actual successful CAS predecessor may still be retired.
 
-Local inode working states do not retain remote chunks. A chunk GET returning 404 reloads the
+Old open snapshots can read retained data packs. A data GET returning 404 reloads the
 inode and retries against its new references, with bounded retries. A clean
 session replaces its entire spool/cache and adopts the new size, holes and
 metadata. A dirty session checks conflicts and reapplies only its local writes,
@@ -210,18 +211,19 @@ append references. Real MinIO tests also verify 3 MiB fsync followed by 2 MiB
 append without replacing the first reference. Mounted-client checks exercise
 mid-stream fsync visibility and eventual background publication after close.
 
-Retirement tests cover excluded versus retained references, failed publication,
-failed/idempotent deletion, cleanup delayed across a later commit, same-chunk
-stale merges and overlap rejection. Refresh tests cover cached-index invalidation,
+Pack tests cover disjoint-patch coalescing, cross-inode sharing, independent inode
+CAS failure, shared upload failure/retry, runtime retention and offline reclamation
+after the last inode reference. Merge tests cover same-record stale merges and
+overlap rejection. Refresh tests cover cached-index invalidation,
 inline/sparse EOF changes, local dirty data/metadata/resize preservation, latched
 upload errors and a missing chunk in the current committed version. Real MinIO
-checks exercise stale readers after retirement; the three-mount runner forces a
-404 beyond the prefetch window and verifies that earlier cached bytes refresh too.
+checks exercise old snapshots and explicit clean-open refresh; the three-mount
+runner verifies retained snapshot reads and adoption of the latest inode on open.
 
 Transport fault tests also cover a lost chunk PUT response resolved by exact
 readback, a connection dropped before chunk publication with a successful retry,
-a lost inode PUT response confirmed before cleanup, an applied inode PUT whose
-failed readback leaves an explicitly ambiguous error without deleting old chunks,
+a lost inode PUT response confirmed by readback, an applied inode PUT whose
+failed readback leaves an explicitly ambiguous error while preserving data packs,
 and a truncated chunk download that never enters the plaintext cache.
 
 Mounted local-sharing checks cover pre-fsync reads/stat/resize through separate

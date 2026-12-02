@@ -4,7 +4,7 @@ Small directories retain the existing `COCFSDIR` v1 sorted inline payload, at
 most 1,024 entries and 64 KiB encoded. An edit exceeding either bound promotes
 the directory to an immutable B+tree. Names remain UTF-8 and 1–255 bytes.
 
-The directory inode still uses inode v8 with Inline content. A `COCFSDIR` v2
+The directory inode still uses inode v10 with Inline content. A `COCFSDIR` v2
 root descriptor replaces the v1 payload for indexed directories:
 
 ```
@@ -58,7 +58,7 @@ objects; an [offline collector](garbage-collection.md) can reclaim them.
 
 ## Compatibility
 
-Header v4, inode v8, inline directory v1 and data chunk v2 remain unchanged.
+Header v4, inode v10, inline directory v1 and data chunk v2 remain unchanged.
 New clients read existing inline volumes and promote directories when necessary.
 Older clients reject directory v2 payloads; do not mix them with indexed writers.
 File extents and mutation history use a separate [file index](file-index.md).

@@ -123,35 +123,41 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
         let fs = header.filesystem_id;
         let inode_name = naming::inode(&unlocked.config.naming, &fs, &root).unwrap();
         let inode_key = SecretKey::generate().unwrap();
+        let data = DataContext {
+            id: [8; 16],
+            key: crypto::random_array().unwrap(),
+        };
+        let data_key = SecretKey::from_bytes(data.key);
         let config = ChunkedContent {
-            naming: NamingConfig {
-                algorithm: naming::algorithm().unwrap(),
-                key: crypto::random_array().unwrap(),
-            },
             size: 11,
             extents: vec![
-                ChunkSlice::whole(0, 5, [9; 16], 10),
-                ChunkSlice::whole(5, 6, [9; 16], 11),
+                ChunkSlice::whole(0, 5, [9; 16], 0),
+                ChunkSlice::whole(
+                    5,
+                    6,
+                    [9; 16],
+                    (5 + enc::nonce_size(&suite).unwrap() + enc::TAG_SIZE) as u32,
+                ),
             ],
         };
-        let mut stored = std::collections::BTreeMap::new();
+        let name = uuid::Uuid::from_bytes([9; 16]).simple().to_string();
+        let mut stored = Vec::new();
         for (index, plain) in [b"hello".as_slice(), b" world"].iter().enumerate() {
-            let name = naming::chunk(
-                &config.naming,
-                &fs,
-                &config.extents[index].allocation,
-                10 + index as u64,
-            )
-            .unwrap();
-            stored.insert(
-                name.clone(),
-                objects::seal_chunk(&inode_key, &fs, &name, &suite, plain).unwrap(),
+            let context = cocryptfs::format::data_chunk::RecordContext {
+                filesystem_id: &fs,
+                data_id: &data.id,
+                object_key: &name,
+                offset: config.extents[index].record_offset,
+            };
+            stored.extend_from_slice(
+                &objects::seal_record(&data_key, &context, &suite, plain).unwrap(),
             );
         }
         let body = InodeBody {
             id: root,
             kind: FILE,
             generation: 1,
+            data: Some(data),
             metadata: Default::default(),
             lease: None,
             deleted: false,
@@ -186,28 +192,37 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
             panic!()
         };
         let mut plaintext = Vec::new();
+        let data = read_body.data.as_ref().unwrap();
+        let reader_data_key = SecretKey::from_bytes(data.key);
         for piece in &config.extents {
             let len = piece.chunk_len;
-            let name = naming::chunk(&config.naming, &fs, &piece.allocation, piece.index).unwrap();
-            let bytes = &stored[&name];
+            let context = cocryptfs::format::data_chunk::RecordContext {
+                filesystem_id: &fs,
+                data_id: &data.id,
+                object_key: &name,
+                offset: piece.record_offset,
+            };
+            let encoded_len = len as usize + enc::nonce_size(&suite).unwrap() + enc::TAG_SIZE;
+            let start = piece.record_offset as usize;
+            let bytes = &stored[start..start + encoded_len];
             plaintext.extend_from_slice(
-                &objects::open_chunk(
-                    &reader_key,
-                    &fs,
-                    &name,
-                    &obj.protected.algorithm,
-                    len,
-                    bytes,
-                )
-                .unwrap(),
+                &objects::open_record(&reader_data_key, &context, &suite, len, bytes).unwrap(),
             );
-            assert!(objects::open_chunk(&reader_key, &fs, "swapped", &suite, len, bytes).is_err());
-            assert!(objects::open_chunk(&reader_key, &fs, &name, &suite, len + 1, bytes).is_err());
+            let swapped = cocryptfs::format::data_chunk::RecordContext {
+                object_key: "swapped",
+                ..context
+            };
+            assert!(objects::open_record(&reader_data_key, &swapped, &suite, len, bytes).is_err());
+            assert!(
+                objects::open_record(&reader_data_key, &context, &suite, len + 1, bytes).is_err()
+            );
+            assert!(objects::open_record(&reader_key, &context, &suite, len, bytes).is_err());
             for pos in [0, bytes.len() - 1] {
-                let mut corrupt = bytes.clone();
+                let mut corrupt = bytes.to_vec();
                 corrupt[pos] ^= 1;
                 assert!(
-                    objects::open_chunk(&reader_key, &fs, &name, &suite, len, &corrupt).is_err()
+                    objects::open_record(&reader_data_key, &context, &suite, len, &corrupt)
+                        .is_err()
                 );
             }
         }
@@ -232,6 +247,7 @@ fn domains_and_contexts_are_distinct() {
     let key = SecretKey::from_bytes([2; 32]);
     let body = kdf::derive(&key, &fs, kdf::Purpose::InodeBody).unwrap();
     let data = kdf::derive(&key, &fs, kdf::Purpose::DataChunk).unwrap();
+    let record = kdf::derive(&key, &fs, kdf::Purpose::DataRecord).unwrap();
     let index = kdf::derive(&key, &fs, kdf::Purpose::FileIndexNaming).unwrap();
 
     let a = enc::algorithm(1).unwrap();
@@ -239,9 +255,11 @@ fn domains_and_contexts_are_distinct() {
     enc::seal(&mut r, &body, b"", b"test").unwrap();
     assert!(enc::open(&r, &data, b"").is_err());
     assert!(enc::open(&r, &index, b"").is_err());
+    assert!(enc::open(&r, &record, b"").is_err());
     let mut data_region = enc::region(enc::algorithm(1).unwrap()).unwrap();
     enc::seal(&mut data_region, &data, b"", b"test").unwrap();
     assert!(enc::open(&data_region, &index, b"").is_err());
+    assert!(enc::open(&data_region, &record, b"").is_err());
     let cfg = NamingConfig {
         algorithm: naming::algorithm().unwrap(),
         key: [3; 32],
@@ -378,5 +396,55 @@ fn keyslot_lifecycle_preserves_keys_and_authenticates_the_complete_slot_list() {
             full.keyslots.push(slot);
         }
         assert!(objects::add_key(&full, &first, b"one", b"extra", &params()).is_err());
+    }
+}
+
+#[test]
+fn packed_records_authenticate_nonce_position_data_id_name_and_length_for_both_suites() {
+    use cocryptfs::format::data_chunk::RecordContext;
+    let fs = [1; 16];
+    let owner = [2; 16];
+    let other = [3; 16];
+    let key = SecretKey::generate().unwrap();
+    for id in suites() {
+        let suite = enc::algorithm(id).unwrap();
+        let a = RecordContext {
+            filesystem_id: &fs,
+            data_id: &owner,
+            object_key: "packs/object",
+            offset: 0,
+        };
+        let first = objects::seal_record(&key, &a, &suite, b"same bytes").unwrap();
+        let b = RecordContext {
+            offset: first.len() as u32,
+            ..a
+        };
+        let second = objects::seal_record(&key, &b, &suite, b"same bytes").unwrap();
+        let nonce = enc::nonce_size(&suite).unwrap();
+        assert_ne!(&first[..nonce], &second[..nonce]);
+        assert_eq!(
+            objects::open_record(&key, &a, &suite, 10, &first)
+                .unwrap()
+                .as_slice(),
+            b"same bytes"
+        );
+        assert!(objects::open_record(&key, &a, &suite, 10, &second).is_err());
+        assert!(objects::open_record(&key, &b, &suite, 10, &first).is_err());
+        let wrong_owner = RecordContext {
+            data_id: &other,
+            ..a
+        };
+        assert!(objects::open_record(&key, &wrong_owner, &suite, 10, &first).is_err());
+        let wrong_object = RecordContext {
+            object_key: "packs/different",
+            ..a
+        };
+        assert!(objects::open_record(&key, &wrong_object, &suite, 10, &first).is_err());
+        assert!(objects::open_record(&key, &a, &suite, 9, &first).is_err());
+        for index in [0, nonce, first.len() - 1] {
+            let mut corrupt = first.clone();
+            corrupt[index] ^= 1;
+            assert!(objects::open_record(&key, &a, &suite, 10, &corrupt).is_err());
+        }
     }
 }

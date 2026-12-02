@@ -28,10 +28,11 @@ cannot protect unlinked-but-open files, mapped files or unpublished uploads.
    preserve all their referenced objects. Deduplicate inode IDs, including hard
    links. Follow directory entries but not symlink pathname targets. Link counts
    are never used to decide reclamation.
-4. Require every referenced object to appear in the inventory. Verify file chunk
-   stored lengths against their authenticated inode references. Missing references,
+4. Require every referenced object to appear in the inventory. Verify each data
+   record's offset and encoded length fit within the listed pack size and format
+   bound. Mark shared UUID packs globally across all reachable inodes. Missing references,
    invalid metadata, inconsistent inode kinds or observed ETag changes abort the
-   scan before any deletion. Data chunk payloads are not downloaded/authenticated:
+   scan before any deletion. Data record payloads are not downloaded/authenticated:
    this command is not a full data-integrity scrub.
 5. Repeat the inventory and require exact equality before any DELETE.
 6. With both deletion flags, HEAD-check each candidate against its inventoried
@@ -48,9 +49,21 @@ the object. Offline operation remains a necessary precondition.
 
 Each volume must own its prefix exclusively. The header is always retained.
 Unreferenced direct children named with exactly 64 lowercase hexadecimal digits
-are reserved CoCryptFS objects and are eligible for deletion. Other keys, including
-nested prefixes and unrelated readable names, are reported as ignored and kept.
+and `packs/<32 lowercase hex digits>` keys are reserved CoCryptFS objects and are
+eligible for deletion. Other keys, including other nested prefixes and unrelated
+readable names, are reported as ignored and kept.
 The collector does not decrypt unreachable inode objects before removing them.
+
+A pack remains live while any reachable inode references any of its records.
+Dead records inside a live pack are retained; compaction is not implemented.
+Runtime inode commits do not delete data packs.
+
+The required encrypted [snapshot catalog](offline-snapshots.md) adds every saved
+tree as another GC root. Saved inode/index objects and referenced live-prefix packs
+are retained. A missing/corrupt catalog or saved dependency aborts before deletion.
+Unreferenced `snapshots/<32 lowercase hex>/<64 lowercase hex>` metadata is reserved
+and collectible. Deleting a snapshot removes its catalog entry; physical cleanup
+waits for offline GC. Reports distinguish live inodes from saved snapshot inodes.
 
 `--max-objects N` bounds inventory size (default 100,000, including ignored keys).
 Exceeding the bound or encountering duplicate/incomplete inventory entries aborts
@@ -78,7 +91,8 @@ contracts for these S3 operations.
 ## Validation
 
 Loopback tests cover paginated inventories, indexed directories, hard-link
-deduplication, inline/chunked/sparse files, dangling symlinks, ignored keys,
+deduplication, inline/chunked/sparse files, cross-inode shared packs and their last
+reference, dangling symlinks, ignored keys,
 inspection without mutation, repeat collection, size limits, missing references,
 invalid/denied metadata, changed inventories, stale pre-delete ETags, denied
 deletion and malformed list responses. Real-store tests exercise conditional

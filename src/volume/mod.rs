@@ -131,12 +131,17 @@ mod file_index;
 mod gc;
 pub mod resources;
 pub use gc::{GcOptions, GcReport};
+mod cow;
 mod lease;
 mod metadata;
 mod namespace;
 pub use lease::Lease;
+mod offline_snapshots;
+mod packs;
 mod session;
 pub mod snapshots;
+pub use crate::format::snapshot::SnapshotInfo;
+pub use offline_snapshots::{SnapshotFile, SnapshotOptions, SnapshotView};
 pub mod writeback;
 pub use metadata::MetadataUpdate;
 pub use session::FileSession;
@@ -146,12 +151,15 @@ pub struct Volume {
     pub root: [u8; 16],
     store: Arc<dyn ObjectStore>,
     prefix: String,
+    // Snapshot metadata has a private prefix; data AAD retains the live pack key.
+    data_prefix: String,
     master: SecretKey,
     names: NamingConfig,
     suite: Algorithm,
     pub chunk_size: usize,
     pub parallelism: usize,
     pub resources: Arc<resources::Resources>,
+    packs: packs::PackWriter,
 }
 #[derive(Clone)]
 pub struct Loaded {
@@ -164,13 +172,6 @@ pub struct Loaded {
 }
 type Piece = crate::format::inode::ChunkSlice;
 
-fn data_naming(body: &InodeBody) -> Option<&NamingConfig> {
-    match &body.content {
-        InodeContent::Chunks(c) => Some(&c.naming),
-        InodeContent::Indexed(c) => Some(&c.naming),
-        _ => None,
-    }
-}
 fn pieces(body: &InodeBody) -> Vec<Piece> {
     match &body.content {
         InodeContent::Chunks(c) => c.extents.clone(),
@@ -270,6 +271,7 @@ impl Volume {
             fs_id: header.filesystem_id,
             root,
             store,
+            data_prefix: prefix.clone(),
             prefix,
             master: unlocked.master_key,
             names: unlocked.config.naming.clone(),
@@ -277,9 +279,13 @@ impl Volume {
             chunk_size,
             parallelism,
             resources: Arc::new(resources::Resources::default()),
+            packs: packs::PackWriter::default(),
         });
         volume
             .create_inode(root, inode::DIRECTORY, metadata)
+            .await?;
+        volume
+            .publish_snapshot_catalog(&crate::format::snapshot::Catalog::default(), None)
             .await?;
         match volume
             .store
@@ -332,6 +338,7 @@ impl Volume {
             fs_id: header.filesystem_id,
             root: unlocked.config.root_inode,
             store,
+            data_prefix: prefix.clone(),
             prefix,
             master: unlocked.master_key,
             names: unlocked.config.naming.clone(),
@@ -339,8 +346,10 @@ impl Volume {
             chunk_size,
             parallelism,
             resources: Arc::new(resources::Resources::default()),
+            packs: packs::PackWriter::default(),
         });
         volume.load(volume.root).await?;
+        volume.read_snapshot_catalog().await?;
         Ok(volume)
     }
     pub fn inode_name(&self, id: &[u8; 16]) -> Result<String> {
@@ -350,12 +359,24 @@ impl Volume {
             naming::inode(&self.names, &self.fs_id, id)?
         ))
     }
-    fn chunk_name(&self, config: &NamingConfig, piece: &Piece) -> Result<String> {
+    fn chunk_name(
+        &self,
+        config: &NamingConfig,
+        allocation: &[u8; 16],
+        index: u64,
+    ) -> Result<String> {
         Ok(format!(
             "{}{}",
             self.prefix,
-            naming::chunk(config, &self.fs_id, &piece.allocation, piece.index)?
+            naming::chunk(config, &self.fs_id, allocation, index)?
         ))
+    }
+    fn data_name(&self, object: &[u8; 16]) -> String {
+        format!(
+            "{}packs/{}",
+            self.data_prefix,
+            uuid::Uuid::from_bytes(*object).simple()
+        )
     }
     pub async fn inode_etag(&self, id: [u8; 16]) -> Result<String> {
         Ok(self.store.head_etag(&self.inode_name(&id)?).await?)
@@ -440,6 +461,14 @@ impl Volume {
                 id,
                 kind,
                 generation: 0,
+                data: if kind == inode::FILE {
+                    Some(inode::DataContext {
+                        id: crypto::random_uuid()?,
+                        key: crypto::random_array()?,
+                    })
+                } else {
+                    None
+                },
                 metadata,
                 lease: None,
                 deleted: false,

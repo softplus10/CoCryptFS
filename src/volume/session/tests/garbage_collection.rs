@@ -276,14 +276,55 @@ async fn gc_preserves_partial_objects_through_index_promotion_and_deletes_last_r
     assert!(server.state.objects.lock().unwrap().contains_key(&original));
     file.write(0, &vec![9; 128 * 1024]).await.unwrap();
     file.commit().await.unwrap();
-    assert!(!server.state.objects.lock().unwrap().contains_key(&original));
+    assert!(server.state.objects.lock().unwrap().contains_key(&original));
     // A collapsing COW tree can leave unpublished intermediate pages. Offline
     // GC may sweep those, but must keep every currently referenced object.
     v.collect_garbage(sweep()).await.unwrap();
+    assert!(!server.state.objects.lock().unwrap().contains_key(&original));
     assert_eq!(v.collect_garbage(sweep()).await.unwrap().deleted_objects, 0);
     let mut reader = v.file(v.load(id).await.unwrap(), &server.cache).unwrap();
     assert_eq!(
         reader.read(0, 128 * 1024).await.unwrap(),
         vec![9; 128 * 1024]
     );
+}
+
+#[tokio::test]
+async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed() {
+    let server = Server::new();
+    let v = Volume::format(
+        Connection::test_client(&server.endpoint),
+        "unit/".into(),
+        b"shared GC",
+        1024 * 1024,
+        2,
+    )
+    .await
+    .unwrap();
+    let mut a = v
+        .file(v.create(v.root, "a", FILE).await.unwrap(), &server.cache)
+        .unwrap();
+    let mut b = v
+        .file(v.create(v.root, "b", FILE).await.unwrap(), &server.cache)
+        .unwrap();
+    a.write(0, &vec![1; 96 * 1024]).await.unwrap();
+    b.write(0, &vec![2; 96 * 1024]).await.unwrap();
+    let (x, y) = tokio::join!(a.commit(), b.commit());
+    x.unwrap();
+    y.unwrap();
+    let pa = pieces(&a.base.body)[0].object;
+    assert_eq!(pa, pieces(&b.base.body)[0].object);
+    let name = v.data_name(&pa);
+    a.resize(0).unwrap();
+    a.commit().await.unwrap();
+    v.collect_garbage(sweep()).await.unwrap();
+    assert!(server.state.objects.lock().unwrap().contains_key(&name));
+    let mut reader = v
+        .file(v.load(b.base.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    assert_eq!(reader.read(0, 96 * 1024).await.unwrap(), vec![2; 96 * 1024]);
+    b.resize(0).unwrap();
+    b.commit().await.unwrap();
+    v.collect_garbage(sweep()).await.unwrap();
+    assert!(!server.state.objects.lock().unwrap().contains_key(&name));
 }

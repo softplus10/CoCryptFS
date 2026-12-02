@@ -1,9 +1,5 @@
-//! Inode v8 file indexes: immutable offset-ordered extents and last-writer ranges.
-use super::{
-    codec,
-    header::{FormatError, NamingConfig},
-    inode::MAX_INLINE_SIZE,
-};
+//! File indexes: immutable offset-ordered extents and last-writer ranges.
+use super::{codec, header::FormatError, inode::MAX_INLINE_SIZE};
 use serde::{Deserialize, Serialize};
 pub const FANOUT: usize = 128;
 pub const MAX_ENTRIES: u64 = 1_000_000;
@@ -25,8 +21,8 @@ pub struct Root {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Value {
     Extent {
-        allocation: [u8; 16],
-        index: u64,
+        object: [u8; 16],
+        record_offset: u32,
         chunk_offset: u32,
         chunk_len: u32,
     },
@@ -48,15 +44,15 @@ impl Record {
         .map_err(|_| FormatError::TooLarge)?;
         let piece = match self.value {
             Value::Extent {
-                allocation,
-                index,
+                object,
+                record_offset,
                 chunk_offset,
                 chunk_len,
             } => super::inode::ChunkSlice {
                 offset: self.start,
                 len,
-                allocation,
-                index,
+                object,
+                record_offset,
                 chunk_offset,
                 chunk_len,
             },
@@ -67,8 +63,8 @@ impl Record {
     }
     pub(crate) fn extent(piece: &super::inode::ChunkSlice) -> Self {
         let value = Value::Extent {
-            allocation: piece.allocation,
-            index: piece.index,
+            object: piece.object,
+            record_offset: piece.record_offset,
             chunk_offset: piece.chunk_offset,
             chunk_len: piece.chunk_len,
         };
@@ -88,7 +84,6 @@ pub enum Page {
 pub struct FileRoot {
     pub size: u64,
     pub allocated: u64,
-    pub naming: NamingConfig,
     pub extents: Option<Root>,
     pub versions: Option<Root>,
     /// EOF and five explicitly changed attribute-field versions.
@@ -124,7 +119,6 @@ impl Root {
 }
 impl FileRoot {
     pub fn validate(&self, generation: u64) -> Result<()> {
-        self.naming.algorithm.validate()?;
         if self.size > i64::MAX as u64
             || self.allocated > self.size
             || self.flags.iter().any(|v| *v > generation)
@@ -214,10 +208,10 @@ impl Page {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        codec::frame(b"COCFSFPG", 2, MAX_INLINE_SIZE, self)
+        codec::frame(b"COCFSFPG", 3, MAX_INLINE_SIZE, self)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let p: Self = codec::unframe(b"COCFSFPG", 2, MAX_INLINE_SIZE, bytes)?;
+        let p: Self = codec::unframe(b"COCFSFPG", 3, MAX_INLINE_SIZE, bytes)?;
         p.validate()?;
         Ok(p)
     }

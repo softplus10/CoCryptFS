@@ -11,7 +11,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-fn validate_name(name: &str) -> Result<()> {
+pub(super) fn validate_name(name: &str) -> Result<()> {
     Directory {
         entries: vec![Entry {
             name: name.into(),

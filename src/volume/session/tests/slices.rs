@@ -45,11 +45,12 @@ async fn repeated_small_fsync_uploads_only_patches_and_cold_reads_fetch_objects_
         assert_eq!(gets.len(), 130);
         assert!(gets.values().all(|&count| count == 1));
     }
-    // Replace every remaining reference to the first object; only now retire it.
+    // Replace its final reference. Runtime keeps the object for volume-wide GC.
     file.write(0, &vec![9; 8 * 1024 * 1024]).await.unwrap();
     file.commit().await.unwrap();
     let objects = server.state.objects.lock().unwrap();
-    assert!(!objects.contains_key(&originals[0]));
+    assert!(objects.contains_key(&originals[0]));
+    assert!(!chunk_names(&volume, &file.base.body).contains(&originals[0]));
     assert!(objects.contains_key(&originals[1]));
 }
 

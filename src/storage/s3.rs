@@ -249,30 +249,40 @@ impl Connection {
         key: &str,
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
-        self.get_class(key, limit, false).await
+        self.get_class(key, limit, false, None).await
     }
     pub async fn get_data(
         &self,
         key: &str,
         limit: usize,
     ) -> Result<Option<StoredObject>, ConnectionError> {
-        self.get_class(key, limit, true).await
+        self.get_class(key, limit, true, None).await
+    }
+    pub async fn get_data_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<StoredObject>, ConnectionError> {
+        if len == 0 {
+            return Err("empty range".into());
+        }
+        let end = offset.checked_add(len as u64).ok_or("range overflow")?;
+        self.get_class(key, len, true, Some((offset, end))).await
     }
     async fn get_class(
         &self,
         key: &str,
         limit: usize,
         data: bool,
+        range: Option<(u64, u64)>,
     ) -> Result<Option<StoredObject>, ConnectionError> {
         let _permit = self.request(data).await?;
-        let mut response = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-        {
+        let mut request = self.client.get_object().bucket(&self.bucket).key(key);
+        if let Some((start, end)) = range {
+            request = request.range(format!("bytes={start}-{}", end - 1));
+        }
+        let mut response = match request.send().await {
             Ok(r) => r,
             Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -283,6 +293,20 @@ impl Connection {
         {
             return Err("S3 object exceeds read limit".into());
         }
+        if let Some((start, end)) = range {
+            let expected = format!("bytes {start}-{}/", end - 1);
+            let actual = response
+                .content_range()
+                .ok_or("S3 range response lacks Content-Range")?;
+            let total = actual
+                .strip_prefix(&expected)
+                .ok_or("S3 returned a different byte range")?
+                .parse::<u64>()
+                .map_err(|_| "invalid S3 range total")?;
+            if total < end {
+                return Err("invalid S3 range total".into());
+            }
+        }
         let etag = response.e_tag().ok_or("S3 response lacks ETag")?.to_owned();
         let mut bytes = Vec::new();
         while let Some(part) = response.body.try_next().await? {
@@ -290,6 +314,9 @@ impl Connection {
                 return Err("S3 object exceeds read limit".into());
             }
             bytes.extend_from_slice(&part);
+        }
+        if range.is_some() && bytes.len() != limit {
+            return Err("truncated S3 range".into());
         }
         Ok(Some(StoredObject { bytes, etag }))
     }
@@ -352,7 +379,7 @@ impl Connection {
                     );
                 }
                 // A matching readback is safe even when the original result was ambiguous.
-                if let Ok(Some(current)) = self.get_class(key, bytes.len(), data).await
+                if let Ok(Some(current)) = self.get_class(key, bytes.len(), data, None).await
                     && current.bytes.as_slice() == bytes.as_ref()
                 {
                     log::info!("S3 PUT confirmed by exact-byte readback after failed response");

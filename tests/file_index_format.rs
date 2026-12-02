@@ -1,4 +1,4 @@
-use cocryptfs::format::{file_index::*, header::NamingConfig};
+use cocryptfs::format::file_index::*;
 fn child() -> Child {
     Child {
         first: 0,
@@ -14,8 +14,8 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
         start: 0,
         end: 10,
         value: Value::Extent {
-            allocation: [2; 16],
-            index: 0,
+            object: [2; 16],
+            record_offset: 0,
             chunk_offset: 0,
             chunk_len: 10,
         },
@@ -64,10 +64,6 @@ fn file_index_summaries_reject_impossible_layouts_and_old_inode_v6() {
     let mut root = FileRoot {
         size: 0,
         allocated: 0,
-        naming: NamingConfig {
-            algorithm: cocryptfs::crypto::naming::algorithm().unwrap(),
-            key: [3; 32],
-        },
         extents: None,
         versions: None,
         flags: [0; 6],
@@ -96,8 +92,8 @@ fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
             start: 100,
             end: 105,
             value: Value::Extent {
-                allocation: [7; 16],
-                index: 3,
+                object: [7; 16],
+                record_offset: 3,
                 chunk_offset,
                 chunk_len,
             },

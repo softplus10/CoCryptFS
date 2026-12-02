@@ -12,7 +12,7 @@ use crate::format::{
     inode::{self, ChunkedContent, InodeContent},
     metadata::{Metadata, Timestamp},
 };
-use std::{collections::BTreeSet, fs::File, path::PathBuf, sync::Arc};
+use std::{fs::File, path::PathBuf, sync::Arc};
 use zeroize::Zeroizing;
 
 pub struct FileSession {
@@ -297,8 +297,8 @@ impl FileSession {
         for piece in result {
             if let Some(last) = merged.last_mut()
                 && last.offset + u64::from(last.len) == piece.offset
-                && last.allocation == piece.allocation
-                && last.index == piece.index
+                && last.object == piece.object
+                && last.record_offset == piece.record_offset
                 && last.chunk_len == piece.chunk_len
                 && last.chunk_offset + last.len == piece.chunk_offset
             {
@@ -320,24 +320,33 @@ impl FileSession {
         covered.gaps_within(self.size)
     }
 
-    async fn stage(&mut self, offset: u64, len: u32) -> Result<()> {
-        self.uploads.wait_for_slot(self.volume.parallelism).await?;
+    async fn stage(&mut self, ranges: &[(u64, u32)]) -> Result<()> {
+        let bytes = ranges.iter().map(|(_, len)| *len as usize).sum();
+        self.uploads
+            .wait_for_slot(&self.volume, bytes, ranges.len())
+            .await?;
         if self.uploads.has_error() {
             return Ok(());
         }
-        self.uploads.ensure_naming(&self.base)?;
-        self.account_metadata(1)?;
-        let memory = self
-            .volume
-            .resources
-            .work_memory(u64::from(len) * 3 + 256)?;
-        let plain = Zeroizing::new(self.read_once(offset, len as usize).await?);
-        self.uploads
-            .enqueue(&self.volume, &self.base, offset, len, plain, memory)
+        self.account_metadata(ranges.len())?;
+        let mut snapshots = Vec::with_capacity(ranges.len());
+        for &(offset, len) in ranges {
+            let memory = self
+                .volume
+                .resources
+                .work_memory(u64::from(len) * 3 + 256)?;
+            let bytes = Zeroizing::new(self.read_once(offset, len as usize).await?);
+            snapshots.push(super::packs::Snapshot {
+                offset,
+                bytes,
+                memory,
+            });
+        }
+        self.uploads.enqueue(&self.volume, &self.base, snapshots)
     }
 
-    /// Only newly appended full chunks are sealed eagerly. Existing regions
-    /// remain mutable until fsync, preserving the existing overwrite policy.
+    /// Seal dirty ranges together, without padding or reading untouched bytes.
+    /// Only complete append records are sent before the commit barrier.
     async fn seal_gaps(&mut self, finalize: bool) -> Result<()> {
         self.uploads.poll();
         if self.uploads.has_error() || self.size <= inode::MAX_INLINE_SIZE as u64 {
@@ -347,6 +356,8 @@ impl FileSession {
             InodeContent::Chunks(_) | InodeContent::Indexed(_) => self.base.body.size()?,
             _ => 0,
         };
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
         for (mut start, end) in self.gaps() {
             if !finalize {
                 start = start.max(append_start);
@@ -356,12 +367,24 @@ impl FileSession {
                 if !finalize && (len as usize) < self.volume.chunk_size {
                     break;
                 }
-                self.stage(start, len).await?;
-                if self.uploads.has_error() {
-                    return Ok(());
+                if !batch.is_empty()
+                    && (bytes + len as usize > self.volume.chunk_size
+                        || batch.len() == crate::format::data_chunk::MAX_PACK_RECORDS)
+                {
+                    self.stage(&batch).await?;
+                    batch.clear();
+                    bytes = 0;
+                    if self.uploads.has_error() {
+                        return Ok(());
+                    }
                 }
+                batch.push((start, len));
+                bytes += len as usize;
                 start += u64::from(len);
             }
+        }
+        if !batch.is_empty() {
+            self.stage(&batch).await?;
         }
         Ok(())
     }
@@ -537,14 +560,12 @@ impl FileSession {
         if let Some(mutation) = self.edits.build_mutation(body.generation) {
             super::record_mutation(&mut body, mutation)?;
         }
-        let retired = self.retired_chunks(&body)?;
         self.base = self.volume.publish_file(&self.base, body).await?;
         self.edits.reset_after_commit(&self.base);
         self.spool.reset_after_commit(self.size);
         self.uploads.reset();
-        // This CAS succeeded. Future writers must build on its references;
-        // stale writers cannot republish chunks retired from this predecessor.
-        self.volume.delete_objects(retired).await;
+        // Data packs may be shared across inodes. Only the offline volume-wide
+        // collector can prove that a pack has no remaining references.
         // Shrinking accounting after publication cannot fail.
         let _ = self.account_metadata(0);
         Ok(())
@@ -556,7 +577,6 @@ impl FileSession {
                 self.read_once(0, self.size as usize).await?,
             ));
         }
-        self.uploads.ensure_naming(&self.base)?;
         let next = self.reusable();
         if next.len() > crate::format::file_index::MAX_ENTRIES as usize {
             return Err(Error::TooLarge);
@@ -565,28 +585,11 @@ impl FileSession {
             return Err(Error::Invalid);
         }
         let chunks = ChunkedContent {
-            naming: self.uploads.resolve_naming(&self.base)?,
             size: self.size,
             extents: next,
         };
         chunks.validate()?;
         Ok(InodeContent::Chunks(chunks))
-    }
-
-    fn retired_chunks(&self, next: &inode::InodeBody) -> Result<BTreeSet<String>> {
-        let names = |body: &inode::InodeBody| -> Result<BTreeSet<String>> {
-            let Some(naming) = super::data_naming(body) else {
-                return Ok(BTreeSet::new());
-            };
-            pieces(body)
-                .iter()
-                .map(|p| self.volume.chunk_name(naming, p))
-                .collect()
-        };
-        let mut retired = names(&self.base.body)?;
-        let retained = names(next)?;
-        retired.retain(|name| !retained.contains(name));
-        Ok(retired)
     }
 }
 
