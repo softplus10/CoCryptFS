@@ -1,8 +1,8 @@
 //! Mount-local, bounded close writeback. No on-disk format or recovery journal.
 use super::{
     Error, FileSession, Result,
+    inode_cache::InodeCache,
     resources::{Memory, Resources},
-    snapshots::Snapshots,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -104,7 +104,7 @@ pub struct Writeback {
     state: Mutex<State>,
     changed: Notify,
     resources: Arc<Resources>,
-    snapshots: Arc<Snapshots>,
+    inode_cache: Arc<InodeCache>,
 }
 
 struct Waiter {
@@ -123,7 +123,7 @@ impl Drop for Waiter {
 }
 
 impl Writeback {
-    pub fn new(resources: Arc<Resources>, snapshots: Arc<Snapshots>) -> Arc<Self> {
+    pub fn new(resources: Arc<Resources>, inode_cache: Arc<InodeCache>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 entries: HashMap::new(),
@@ -134,7 +134,7 @@ impl Writeback {
             }),
             changed: Notify::new(),
             resources,
-            snapshots,
+            inode_cache,
         })
     }
 
@@ -390,7 +390,7 @@ impl Writeback {
                     break;
                 };
                 let runtime = runtime.clone();
-                let snapshots = self.snapshots.clone();
+                let inode_cache = self.inode_cache.clone();
                 jobs.spawn_blocking(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut working = session.lock().unwrap();
@@ -402,7 +402,7 @@ impl Writeback {
                             }
                         });
                         if result.is_ok() {
-                            snapshots.published(&working.base);
+                            inode_cache.published(&working.base);
                         }
                         result
                     }))

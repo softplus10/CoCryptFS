@@ -5,7 +5,7 @@ use crate::format::{
 };
 
 async fn indexed(server: &Server, count: usize) -> (Arc<Volume>, Directory) {
-    let (volume, _) = server.file().await;
+    let (volume, _) = server.file_with_single_record_packs(128 * 1024).await;
     let root = volume
         .create_inode(volume.root, inode::DIRECTORY, Default::default())
         .await
@@ -162,7 +162,7 @@ async fn indexed_directory_failed_upload_or_cas_keeps_committed_pages_and_stale_
 #[tokio::test]
 async fn indexed_directory_prunes_empty_leaf_collapses_root_and_becomes_empty_inline() {
     let server = Server::new();
-    let (v, _) = server.file().await;
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
     let loaded = v
         .create_inode(v.root, inode::DIRECTORY, Default::default())
         .await
@@ -230,9 +230,11 @@ async fn password_change_only_updates_header_and_existing_mount_can_keep_writing
         connection.clone(),
         prefix.into(),
         b"old",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -265,9 +267,11 @@ async fn password_change_only_updates_header_and_existing_mount_can_keep_writing
             prefix.into(),
             b"old",
             None,
-            128 * 1024,
-            crate::volume::DEFAULT_PACK_SIZE,
-            2
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                parallelism: 2,
+                ..WriterPolicy::default()
+            }
         )
         .await
         .is_err()
@@ -277,9 +281,11 @@ async fn password_change_only_updates_header_and_existing_mount_can_keep_writing
         prefix.into(),
         b"new",
         None,
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -305,9 +311,11 @@ async fn competing_password_changes_have_one_winner_and_never_overwrite_it() {
         connection.clone(),
         prefix.into(),
         b"old",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -326,9 +334,11 @@ async fn competing_password_changes_have_one_winner_and_never_overwrite_it() {
         prefix.into(),
         winner,
         None,
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -338,9 +348,11 @@ async fn competing_password_changes_have_one_winner_and_never_overwrite_it() {
             prefix.into(),
             loser,
             None,
-            128 * 1024,
-            crate::volume::DEFAULT_PACK_SIZE,
-            2
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                parallelism: 2,
+                ..WriterPolicy::default()
+            }
         )
         .await
         .is_err()

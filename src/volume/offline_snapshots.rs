@@ -153,9 +153,7 @@ impl Volume {
             master: SecretKey::from_bytes(self.master.0),
             names: self.names.clone(),
             suite: self.suite.clone(),
-            chunk_size: self.chunk_size,
-            pack_size: self.pack_size,
-            parallelism: self.parallelism,
+            writer: self.writer,
             resources: self.resources.clone(),
             packs: super::packs::PackWriter::default(),
         })

@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn separated_patches_share_one_uuid_pack_and_keep_nonce_in_record_headers() {
     let server = Server::new();
-    let (v, mut file) = server.file_with_chunk_size(8 * 1024 * 1024).await;
+    let (v, mut file) = server.file_with_single_record_packs(8 * 1024 * 1024).await;
     let mut expected = vec![7; 1024 * 1024];
     file.write(0, &expected).await.unwrap();
     file.commit().await.unwrap();
@@ -46,7 +46,7 @@ async fn separated_patches_share_one_uuid_pack_and_keep_nonce_in_record_headers(
 #[tokio::test]
 async fn concurrent_inodes_share_a_pack_and_each_reads_only_its_own_authenticated_record() {
     let server = Server::new();
-    let (v, mut a) = server.file_with_chunk_size(1024 * 1024).await;
+    let (v, mut a) = server.file_with_single_record_packs(1024 * 1024).await;
     let mut b = v
         .file(
             v.create_inode([5; 16], FILE, Default::default())
@@ -91,7 +91,7 @@ async fn concurrent_inodes_share_a_pack_and_each_reads_only_its_own_authenticate
 #[tokio::test]
 async fn one_inode_cas_failure_does_not_delete_shared_data_or_fail_the_other_inode() {
     let server = Server::new();
-    let (v, mut a) = server.file_with_chunk_size(1024 * 1024).await;
+    let (v, mut a) = server.file_with_single_record_packs(1024 * 1024).await;
     let mut b = v
         .file(
             v.create_inode([5; 16], FILE, Default::default())
@@ -131,7 +131,7 @@ async fn one_inode_cas_failure_does_not_delete_shared_data_or_fail_the_other_ino
 #[tokio::test]
 async fn failed_shared_upload_is_reported_to_all_inodes_and_retry_preserves_local_bytes() {
     let server = Server::new();
-    let (v, mut a) = server.file_with_chunk_size(1024 * 1024).await;
+    let (v, mut a) = server.file_with_single_record_packs(1024 * 1024).await;
     let mut b = v
         .file(
             v.create_inode([5; 16], FILE, Default::default())
@@ -171,7 +171,13 @@ async fn larger_pack_combines_full_records_and_holds_reservations_through_upload
     let server = Server::new();
     let chunk_size = 128 * 1024;
     let pack_size = 4 * chunk_size;
-    let (v, mut file) = server.file_with_sizes(chunk_size, pack_size).await;
+    let (v, mut file) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size,
+            pack_size,
+            parallelism: 2,
+        })
+        .await;
     let memory_before = v.resources.usage().0;
     *server.state.block.lock().unwrap() = true;
     let expected: Vec<_> = (0..pack_size).map(|i| (i / chunk_size) as u8).collect();
@@ -215,9 +221,11 @@ async fn invalid_pack_sizes_are_rejected_before_storage_access() {
             Connection::test_client(&server.endpoint),
             "unit/".into(),
             b"password",
-            128 * 1024,
-            pack_size,
-            2,
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                pack_size,
+                parallelism: 2,
+            },
         )
         .await;
         let Err(error) = result else {
@@ -235,7 +243,13 @@ async fn paced_small_writes_fill_a_pack_before_upload() {
         let server = Server::new();
         let chunk_size = 8 * 1024 * 1024;
         let pack_size = pack_mib * 1024 * 1024;
-        let (v, mut file) = server.file_with_sizes(chunk_size, pack_size).await;
+        let (v, mut file) = server
+            .file_with_policy(WriterPolicy {
+                chunk_size,
+                pack_size,
+                parallelism: 2,
+            })
+            .await;
         let bytes = vec![73; 1024 * 1024];
         let started = std::time::Instant::now();
         let mut peak_memory = 0;
@@ -273,7 +287,13 @@ async fn paced_small_writes_fill_a_pack_before_upload() {
 #[tokio::test]
 async fn commit_flushes_a_partial_pack_without_waiting_for_more_writes() {
     let server = Server::new();
-    let (v, mut file) = server.file_with_sizes(128 * 1024, 512 * 1024).await;
+    let (v, mut file) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size: 128 * 1024,
+            pack_size: 512 * 1024,
+            parallelism: 2,
+        })
+        .await;
     file.write(0, &vec![9; 128 * 1024]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(server.state.pack_puts.load(Ordering::SeqCst), 0);
@@ -296,7 +316,13 @@ async fn a_full_upload_window_flushes_an_unjoinable_partial_pack_before_waiting(
     let server = Server::new();
     let chunk = 128 * 1024;
     // Only two full records fit, leaving unused space in each pack.
-    let (v, mut file) = server.file_with_sizes(chunk, 2 * chunk + chunk / 2).await;
+    let (v, mut file) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size: chunk,
+            pack_size: 2 * chunk + chunk / 2,
+            parallelism: 2,
+        })
+        .await;
     let id = file.base.body.id;
     *server.state.block.lock().unwrap() = true;
     let writer = tokio::spawn(async move {
@@ -321,7 +347,13 @@ async fn a_full_upload_window_flushes_an_unjoinable_partial_pack_before_waiting(
 async fn memory_pressure_flushes_partial_packs_and_backpressures_writes() {
     let server = Server::new();
     let chunk = 128 * 1024;
-    let (v, mut file) = server.file_with_sizes(chunk, 4 * chunk).await;
+    let (v, mut file) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size: chunk,
+            pack_size: 4 * chunk,
+            parallelism: 2,
+        })
+        .await;
     v.resources
         .configure(crate::volume::resources::Limits {
             memory_bytes: 1152 * 1024,
@@ -359,7 +391,13 @@ async fn memory_pressure_flushes_partial_packs_and_backpressures_writes() {
 async fn memory_waits_for_another_inode_and_keeps_its_upload_failure_separate() {
     let server = Server::new();
     let chunk = 128 * 1024;
-    let (v, mut a) = server.file_with_sizes(chunk, 4 * chunk).await;
+    let (v, mut a) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size: chunk,
+            pack_size: 4 * chunk,
+            parallelism: 2,
+        })
+        .await;
     let mut b = v
         .file(
             v.create_inode([5; 16], FILE, Default::default())
@@ -405,7 +443,13 @@ async fn memory_waits_for_another_inode_and_keeps_its_upload_failure_separate() 
 async fn memory_pressure_waits_for_running_upload_before_flushing_the_next_pack() {
     let server = Server::new();
     let chunk = 128 * 1024;
-    let (v, mut file) = server.file_with_sizes(chunk, 4 * chunk).await;
+    let (v, mut file) = server
+        .file_with_policy(WriterPolicy {
+            chunk_size: chunk,
+            pack_size: 4 * chunk,
+            parallelism: 2,
+        })
+        .await;
     v.resources
         .configure(crate::volume::resources::Limits {
             memory_bytes: 3 * 1024 * 1024,

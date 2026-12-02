@@ -6,7 +6,7 @@ pub(super) use super::{
 use cocryptfs::{
     format::{directory::Entry, inode, metadata::Metadata},
     volume::{
-        Error, Loaded, Volume, resources::Memory, snapshots::Snapshots, writeback::Writeback,
+        Error, Loaded, Volume, inode_cache::InodeCache, resources::Memory, writeback::Writeback,
     },
 };
 use fuser::*;
@@ -26,7 +26,7 @@ pub struct S3Filesystem {
     inodes: Mutex<InodeTable>,
     handles: Mutex<HandleTable>,
     pub(super) cache: PathBuf,
-    pub(super) snapshots: Arc<Snapshots>,
+    pub(super) inode_cache: Arc<InodeCache>,
     pub(super) writeback: Arc<Writeback>,
     pub(super) capacity_bytes: u64,
     poller: tokio::task::JoinHandle<()>,
@@ -41,14 +41,14 @@ impl S3Filesystem {
         poll_interval: Duration,
     ) -> Self {
         let root_id = volume.root;
-        let snapshots = Arc::new(Snapshots::new(volume.clone()));
-        let writeback = Writeback::new(volume.resources.clone(), snapshots.clone());
+        let inode_cache = Arc::new(InodeCache::new(volume.clone()));
+        let writeback = Writeback::new(volume.resources.clone(), inode_cache.clone());
         let writer = runtime.spawn(
             writeback
                 .clone()
-                .run(runtime.handle().clone(), volume.parallelism),
+                .run(runtime.handle().clone(), volume.writer.parallelism),
         );
-        let polling = snapshots.clone();
+        let polling = inode_cache.clone();
         let poller = runtime.spawn(async move {
             let mut interval = tokio::time::interval(poll_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -65,7 +65,7 @@ impl S3Filesystem {
             inodes: Mutex::new(InodeTable::new(root_id, DEFAULT_MAX_NODES)),
             handles: Mutex::new(HandleTable::new(DEFAULT_MAX_NODES)),
             cache,
-            snapshots,
+            inode_cache,
             writeback,
             poller,
             writer,
@@ -193,7 +193,7 @@ impl S3Filesystem {
         }
         let loaded = match loaded {
             Some(loaded) => loaded,
-            None => self.runtime.block_on(self.snapshots.open(node.id))?,
+            None => self.runtime.block_on(self.inode_cache.open(node.id))?,
         };
         let candidate = Arc::new(Mutex::new(self.volume.file(loaded, &self.cache)?));
         loop {
@@ -243,7 +243,7 @@ impl S3Filesystem {
                 log::error!("final release writeback remains pending: {error}");
             }
         }
-        self.snapshots.unpin(handle.id);
+        self.inode_cache.unpin(handle.id);
         self.unpin_node(INodeNo(handle.ino));
         self.handles
             .lock()
@@ -269,7 +269,7 @@ impl S3Filesystem {
             if reused {
                 self.runtime.block_on(working.validate_open())?;
             }
-            self.snapshots.pin(&working.base);
+            self.inode_cache.pin(&working.base);
             (
                 working.base.body.id,
                 (flags.0 & libc::O_ACCMODE == libc::O_RDWR).then_some(working.base.body.generation),

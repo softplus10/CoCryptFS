@@ -331,37 +331,42 @@ impl FileSession {
         self.account_metadata(ranges.len())?;
         let mut snapshots = Vec::with_capacity(ranges.len());
         for &(offset, len) in ranges {
-            // Pending snapshots live until upload, so leave the normal 25%
-            // headroom available for metadata and commit/read working memory.
-            let memory = loop {
-                match self.volume.resources.memory(u64::from(len) * 3 + 256) {
-                    Ok(memory) => break memory,
-                    Err(Error::NoMemory) => {
-                        // Prefer a running upload: its completion may let this
-                        // pending pack fill instead of sending it out early.
-                        if !self.volume.packs.wait_for_upload().await {
-                            self.volume.packs.flush(&self.volume, None);
-                            if !self.volume.packs.wait_for_upload().await {
-                                // A completion may have raced with the scan.
-                                break self.volume.resources.memory(u64::from(len) * 3 + 256)?;
-                            }
-                        }
-                        self.uploads.poll();
-                        if self.uploads.has_error() {
-                            return Ok(());
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
+            let memory = self.reserve_snapshot_memory(len).await?;
             let bytes = Zeroizing::new(self.read_once(offset, len as usize).await?);
-            snapshots.push(super::packs::Snapshot {
+            snapshots.push(super::packs::RecordSnapshot {
                 offset,
                 bytes,
                 memory,
             });
         }
         self.uploads.enqueue(&self.volume, &self.base, snapshots)
+    }
+
+    async fn reserve_snapshot_memory(&mut self, len: u32) -> Result<super::resources::Memory> {
+        // Snapshots live until upload. Leave the normal 25% work headroom
+        // available for metadata and commit/read working memory.
+        let bytes = super::resources::record_buffer_bytes(len);
+        loop {
+            match self.volume.resources.memory(bytes) {
+                Ok(memory) => return Ok(memory),
+                Err(Error::NoMemory) => {
+                    // Prefer a running upload so the pending pack can keep filling.
+                    if !self.volume.packs.wait_for_upload().await {
+                        self.volume.packs.flush_pending(&self.volume);
+                        if !self.volume.packs.wait_for_upload().await {
+                            // A completion may have raced with the scan.
+                            return self.volume.resources.memory(bytes);
+                        }
+                    }
+                    self.uploads.poll();
+                    if let Some(error) = self.uploads.take_error() {
+                        // write/commit latch sealing errors before returning.
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Seal dirty ranges together, without padding or reading untouched bytes.
@@ -382,12 +387,12 @@ impl FileSession {
                 start = start.max(append_start);
             }
             while start < end {
-                let len = (end - start).min(self.volume.chunk_size as u64) as u32;
-                if !finalize && (len as usize) < self.volume.chunk_size {
+                let len = (end - start).min(self.volume.writer.chunk_size as u64) as u32;
+                if !finalize && (len as usize) < self.volume.writer.chunk_size {
                     break;
                 }
                 if !batch.is_empty()
-                    && (bytes + len as usize > self.volume.chunk_size
+                    && (bytes + len as usize > self.volume.writer.chunk_size
                         || batch.len() == crate::format::data_chunk::MAX_PACK_RECORDS)
                 {
                     self.stage(&batch).await?;

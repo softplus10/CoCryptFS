@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 type Status = Option<std::result::Result<(), Arc<Error>>>;
 pub(super) type Receipt = watch::Receiver<Status>;
-pub(super) struct Snapshot {
+pub(super) struct RecordSnapshot {
     pub offset: u64,
     pub bytes: Zeroizing<Vec<u8>>,
     pub memory: resources::Memory,
@@ -23,7 +23,7 @@ pub(super) struct Snapshot {
 struct Record {
     piece: Piece,
     suite: Algorithm,
-    snapshot: Snapshot,
+    snapshot: RecordSnapshot,
 }
 struct Pack {
     id: [u8; 16],
@@ -53,15 +53,15 @@ impl PackWriter {
         &self,
         volume: &Arc<Volume>,
         base: &Loaded,
-        snapshots: Vec<Snapshot>,
+        snapshots: Vec<RecordSnapshot>,
     ) -> Result<(Vec<Piece>, Receipt)> {
         let bytes: usize = snapshots.iter().map(|s| s.bytes.len()).sum();
         if snapshots.is_empty()
             || snapshots.len() > MAX_PACK_RECORDS
-            || bytes > volume.pack_size
+            || bytes > volume.writer.pack_size
             || snapshots
                 .iter()
-                .any(|s| s.bytes.is_empty() || s.bytes.len() > volume.chunk_size)
+                .any(|s| s.bytes.is_empty() || s.bytes.len() > volume.writer.chunk_size)
         {
             return Err(Error::Invalid);
         }
@@ -81,7 +81,7 @@ impl PackWriter {
         let mut pending = self.pending.lock().unwrap();
         let previous = if pending
             .as_ref()
-            .is_some_and(|p| !Self::fits(p, bytes, snapshots.len(), volume.pack_size))
+            .is_some_and(|p| !Self::fits(p, bytes, snapshots.len(), volume.writer.pack_size))
         {
             pending.take()
         } else {
@@ -108,8 +108,8 @@ impl PackWriter {
             });
         }
         let receipt = pack.status.subscribe();
-        let full =
-            pack.plaintext_bytes == volume.pack_size || pack.records.len() == MAX_PACK_RECORDS;
+        let full = pack.plaintext_bytes == volume.writer.pack_size
+            || pack.records.len() == MAX_PACK_RECORDS;
         let sealed = if full { pending.take() } else { None };
         // Register uploads before releasing the pending lock so a memory
         // waiter cannot miss a pack between sealing and registration.
@@ -119,14 +119,19 @@ impl PackWriter {
         drop(pending);
         Ok((pieces, receipt))
     }
-    /// A barrier closes only its own pending pack; memory pressure closes any
-    /// pending pack. The ID check avoids flushing a newer pack after a race.
-    pub fn flush(&self, volume: &Arc<Volume>, expected: Option<[u8; 16]>) {
+    /// Memory pressure can close any pending pack to release its reservations.
+    pub fn flush_pending(&self, volume: &Arc<Volume>) {
         let mut pending = self.pending.lock().unwrap();
-        if pending
-            .as_ref()
-            .is_some_and(|p| expected.is_none_or(|id| p.id == id))
-        {
+        if let Some(pack) = pending.take() {
+            Self::upload(volume.clone(), pack);
+        }
+    }
+
+    /// A barrier closes only its own pending pack. Checking the ID under the
+    /// lock avoids flushing a newer pack if another writer sealed this one.
+    pub fn flush_if_pending(&self, volume: &Arc<Volume>, id: [u8; 16]) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.as_ref().is_some_and(|p| p.id == id) {
             Self::upload(volume.clone(), pending.take().unwrap());
         }
     }

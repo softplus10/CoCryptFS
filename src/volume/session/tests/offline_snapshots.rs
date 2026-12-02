@@ -12,9 +12,11 @@ async fn volume(server: &Server, suite: u16) -> Arc<Volume> {
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"snapshots",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -84,9 +86,11 @@ async fn saved_data_survives_live_overwrite_unlink_gc_and_reopen_for_both_suites
             "unit/".into(),
             b"snapshots",
             None,
-            128 * 1024,
-            crate::volume::DEFAULT_PACK_SIZE,
-            2,
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                parallelism: 2,
+                ..WriterPolicy::default()
+            },
         )
         .await
         .unwrap();
@@ -370,9 +374,11 @@ async fn catalog_ciphertext_cannot_be_moved_to_another_volume_or_prefix() {
         Connection::test_client(&server.endpoint),
         "other/".into(),
         b"snapshots",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();

@@ -9,9 +9,11 @@ async fn volume(server: &Server) -> Arc<Volume> {
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"gc test",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap()
@@ -297,9 +299,11 @@ async fn volume_gc_keeps_shared_packs_until_the_last_inode_reference_is_removed(
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"shared GC",
-        1024 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 1024 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();

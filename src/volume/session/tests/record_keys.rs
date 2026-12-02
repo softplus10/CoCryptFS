@@ -6,9 +6,11 @@ async fn volume(server: &Server, suite: u16) -> Arc<Volume> {
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"record keys",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -213,11 +215,13 @@ async fn share_copy_rejects_source_changes_and_never_publishes_partial_results()
 async fn multi_chunk_share_copy_batches_inode_publications_and_preserves_bytes() {
     let server = Server::new();
     let mut v = volume(&server, 1).await;
-    Arc::get_mut(&mut v).unwrap().pack_size = 4 * v.chunk_size;
+    Arc::get_mut(&mut v).unwrap().writer.pack_size = 4 * v.writer.chunk_size;
     let loaded = v.create(v.root, "source", FILE).await.unwrap();
     let id = loaded.body.id;
     let mut source = v.file(loaded, &server.cache).unwrap();
-    let bytes: Vec<_> = (0..10 * v.chunk_size).map(|i| (i % 251) as u8).collect();
+    let bytes: Vec<_> = (0..10 * v.writer.chunk_size)
+        .map(|i| (i % 251) as u8)
+        .collect();
     source.write(0, &bytes).await.unwrap();
     source.commit().await.unwrap();
     let etag = source.base.etag.clone();

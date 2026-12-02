@@ -344,7 +344,7 @@ impl S3Filesystem {
             let entries = self.runtime.block_on(self.volume.directory_after(
                 cursor.id,
                 cursor.after.as_deref(),
-                self.volume.parallelism.min(8),
+                self.volume.writer.parallelism.min(8),
             ))?;
             let loaded = self.runtime.block_on(async {
                 let mut jobs = tokio::task::JoinSet::new();

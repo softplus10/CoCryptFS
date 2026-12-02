@@ -1,6 +1,12 @@
 //! Mount-local accounting. No remote counter or extra publication is involved.
 use super::{Error, Result};
 use std::sync::{Arc, Mutex};
+/// Conservative reservation for a record's plaintext, encryption/decryption
+/// temporaries and assembled wire bytes, including header/allocation overhead.
+pub(super) fn record_buffer_bytes(plaintext_len: u32) -> u64 {
+    u64::from(plaintext_len) * 3 + 256
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub memory_bytes: u64,

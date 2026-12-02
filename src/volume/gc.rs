@@ -268,7 +268,7 @@ impl Volume {
                         .map_err(|e| Error::Other(format!("GC delete failed for {}: {e}; earlier deletions may have completed", object.key).into()))?;
                     Ok::<_, Error>(object.size)
                 });
-                if jobs.len() >= self.parallelism {
+                if jobs.len() >= self.writer.parallelism {
                     add(&mut report.deleted_bytes, jobs.join_next().await.unwrap()??)?;
                     report.deleted_objects += 1;
                 }

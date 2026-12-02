@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn repeated_small_fsync_uploads_only_patches_and_cold_reads_fetch_objects_once() {
     let server = Server::new();
-    let (volume, mut file) = server.file_with_chunk_size(8 * 1024 * 1024).await;
+    let (volume, mut file) = server.file_with_single_record_packs(8 * 1024 * 1024).await;
     let mut expected: Vec<u8> = (0..16 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     file.write(0, &expected).await.unwrap();
     file.commit().await.unwrap();
@@ -57,7 +57,7 @@ async fn repeated_small_fsync_uploads_only_patches_and_cold_reads_fetch_objects_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overwrite_and_truncate_preserve_slices_of_in_flight_uploads() {
     let server = Server::new();
-    let (volume, mut file) = server.file().await;
+    let (volume, mut file) = server.file_with_single_record_packs(128 * 1024).await;
     *server.state.block.lock().unwrap() = true;
     let mut expected = vec![7; 256 * 1024];
     file.write(0, &expected).await.unwrap();
@@ -87,7 +87,7 @@ async fn overwrite_and_truncate_preserve_slices_of_in_flight_uploads() {
 #[tokio::test]
 async fn dirty_patch_survives_fetching_surrounding_slices() {
     let server = Server::new();
-    let (volume, mut file) = server.file().await;
+    let (volume, mut file) = server.file_with_single_record_packs(128 * 1024).await;
     let mut expected = vec![8; 128 * 1024];
     file.write(0, &expected).await.unwrap();
     file.commit().await.unwrap();

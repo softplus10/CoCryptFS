@@ -4,6 +4,7 @@ use super::{
     password_input,
 };
 use clap::{Args as ClapArgs, Subcommand};
+use cocryptfs::volume::WriterPolicy;
 use cocryptfs::{
     format::inode,
     storage::s3::ConnectionError,
@@ -121,9 +122,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             args.key.prefix,
             &password,
             args.key.slot.map(|s| *s.as_bytes()),
-            8 * 1024 * 1024,
-            cocryptfs::volume::DEFAULT_PACK_SIZE,
-            8,
+            WriterPolicy::default(),
         )
         .await?;
         match args.command {

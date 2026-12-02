@@ -55,15 +55,17 @@ impl Volume {
             .await?;
         let mut output = self.file(output, cache_dir)?;
         output.resize(size)?;
-        let _buffer_memory = self.resources.work_memory(self.chunk_size as u64 + 4096)?;
+        let _buffer_memory = self
+            .resources
+            .work_memory(self.writer.chunk_size as u64 + 4096)?;
         // Commit one pack's worth of copied bytes (at most 64 MiB, plus one
         // record when sizes do not divide evenly), rather than every record.
-        let commit_threshold = self.pack_size as u64;
+        let commit_threshold = self.writer.pack_size as u64;
         let mut staged_bytes = 0;
         for &(start, end) in ranges.iter() {
             let mut offset = start;
             while offset < end {
-                let count = (end - offset).min(self.chunk_size as u64) as usize;
+                let count = (end - offset).min(self.writer.chunk_size as u64) as usize;
                 let bytes = Zeroizing::new(input.read(offset, count).await?);
                 if bytes.len() != count {
                     return Err(Error::Conflict);

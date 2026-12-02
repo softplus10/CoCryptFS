@@ -1,7 +1,7 @@
 //! Session-local references and error delivery for the volume's shared pack writer.
 use super::super::{
     Error, Loaded, Piece, Result, Volume,
-    packs::{self, Snapshot},
+    packs::{self, RecordSnapshot},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -79,10 +79,10 @@ impl UploadPipeline {
         }
     }
     fn flush_pending(&self, volume: &Arc<Volume>) {
-        if let Some(id) = volume.packs.joining(0, 0, volume.pack_size)
+        if let Some(id) = volume.packs.joining(0, 0, volume.writer.pack_size)
             && self.observed.contains(&id)
         {
-            volume.packs.flush(volume, Some(id));
+            volume.packs.flush_if_pending(volume, id);
         }
     }
     pub async fn drain(&mut self, volume: &Arc<Volume>) {
@@ -102,10 +102,10 @@ impl UploadPipeline {
         records: usize,
     ) -> Result<()> {
         self.poll();
-        while self.in_flight.len() >= volume.parallelism {
+        while self.in_flight.len() >= volume.writer.parallelism {
             if volume
                 .packs
-                .joining(bytes, records, volume.pack_size)
+                .joining(bytes, records, volume.writer.pack_size)
                 .is_some_and(|id| self.observed.contains(&id))
             {
                 break;
@@ -120,7 +120,7 @@ impl UploadPipeline {
         &mut self,
         volume: &Arc<Volume>,
         base: &Loaded,
-        snapshots: Vec<Snapshot>,
+        snapshots: Vec<RecordSnapshot>,
     ) -> Result<()> {
         let (pieces, receipt) = volume.packs.submit(volume, base, snapshots)?;
         let id = pieces[0].object;

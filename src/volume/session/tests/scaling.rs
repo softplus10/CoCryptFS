@@ -11,9 +11,11 @@ async fn inherited_create_reuses_parent_read_and_keeps_setgid_rules() {
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"inherit test",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
         crate::format::metadata::Metadata::new(10, 42, 0o2775),
     )
     .await
@@ -93,9 +95,11 @@ pub(super) async fn large(server: &Server) -> (Arc<Volume>, [u8; 16]) {
         Connection::test_client(&server.endpoint),
         "unit/".into(),
         b"index test",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -227,7 +231,7 @@ async fn indexed_history_keeps_disjoint_merge_overlap_and_sparse_resize_rules() 
 #[tokio::test]
 async fn mount_budgets_preserve_dirty_data_release_spool_and_fail_before_publication() {
     let server = Server::new();
-    let (v, mut a) = server.file().await;
+    let (v, mut a) = server.file_with_single_record_packs(128 * 1024).await;
     v.resources
         .configure(Limits {
             memory_bytes: 4 * 1024 * 1024,
@@ -281,7 +285,7 @@ async fn mount_budgets_preserve_dirty_data_release_spool_and_fail_before_publica
 #[tokio::test]
 async fn directory_batches_are_bounded() {
     let server = Server::new();
-    let (v, _) = server.file().await;
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
     v.create_inode(v.root, inode::DIRECTORY, Default::default())
         .await
         .unwrap();
@@ -312,7 +316,7 @@ async fn directory_batches_are_bounded() {
 #[tokio::test]
 async fn shared_request_budget_leaves_control_capacity_and_releases_failed_put_permits() {
     let server = Server::new();
-    let (v, _) = server.file().await;
+    let (v, _) = server.file_with_single_record_packs(128 * 1024).await;
     let c = Connection::test_client(&server.endpoint)
         .with_request_limit(2)
         .unwrap();
@@ -405,7 +409,7 @@ async fn indexed_missing_pages_and_failed_inode_publication_preserve_the_previou
 #[tokio::test]
 async fn exhausted_metadata_budget_does_not_change_sparse_layout_before_acceptance() {
     let server = Server::new();
-    let (v, mut f) = server.file().await;
+    let (v, mut f) = server.file_with_single_record_packs(128 * 1024).await;
     f.resize(512 * 1024).unwrap();
     f.commit().await.unwrap();
     v.resources
@@ -432,7 +436,7 @@ async fn exhausted_metadata_budget_does_not_change_sparse_layout_before_acceptan
 #[tokio::test]
 async fn indexed_inline_history_never_discloses_the_volume_naming_key() {
     let server = Server::new();
-    let (v, f) = server.file().await;
+    let (v, f) = server.file_with_single_record_packs(128 * 1024).await;
     let mut body = f.base.body.clone();
     body.generation = 600;
     body.content = InodeContent::Inline(vec![7; 4096]);

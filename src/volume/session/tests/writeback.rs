@@ -1,14 +1,14 @@
 use super::*;
 use crate::volume::{
+    inode_cache::InodeCache,
     resources::Limits,
-    snapshots::Snapshots,
     writeback::{Session, Writeback},
 };
 
 #[tokio::test]
 async fn completed_session_bookkeeping_is_released_after_last_external_reference() {
     let server = Server::new();
-    let (volume, session) = server.file().await;
+    let (volume, session) = server.file_with_single_record_packs(128 * 1024).await;
     let session = Arc::new(Mutex::new(session));
     let id = session.lock().unwrap().base.body.id;
     let (queue, worker) = start(&volume, 1);
@@ -36,7 +36,7 @@ fn start(
 ) -> (Arc<Writeback>, tokio::task::JoinHandle<()>) {
     let queue = Writeback::new(
         volume.resources.clone(),
-        Arc::new(Snapshots::new(volume.clone())),
+        Arc::new(InodeCache::new(volume.clone())),
     );
     let worker = tokio::spawn(
         queue
@@ -65,7 +65,7 @@ async fn inode_blocked(server: &Server, before: usize) {
 #[tokio::test]
 async fn close_is_nonblocking_retains_state_and_other_inode_can_fsync() {
     let server = Server::new();
-    let (volume, a) = server.file().await;
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
     let a = Arc::new(Mutex::new(a));
     let b = second(&volume, &server).await;
     let (queue, worker) = start(&volume, 2);
@@ -118,7 +118,7 @@ async fn close_is_nonblocking_retains_state_and_other_inode_can_fsync() {
 #[tokio::test]
 async fn failed_closed_inode_survives_and_requires_observation_before_explicit_retry() {
     let server = Server::new();
-    let (volume, a) = server.file().await;
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
     let a = Arc::new(Mutex::new(a));
     let id = a.lock().unwrap().base.body.id;
     let (queue, worker) = start(&volume, 2);
@@ -158,7 +158,7 @@ async fn failed_closed_inode_survives_and_requires_observation_before_explicit_r
 #[tokio::test]
 async fn unmount_drains_successes_and_reports_failed_closed_files_without_retry() {
     let server = Server::new();
-    let (volume, a) = server.file().await;
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
     let a = Arc::new(Mutex::new(a));
     let id = a.lock().unwrap().base.body.id;
     let (queue, worker) = start(&volume, 1);
@@ -179,7 +179,7 @@ async fn unmount_drains_successes_and_reports_failed_closed_files_without_retry(
 #[tokio::test]
 async fn queue_bound_and_spool_backpressure_release_closed_resources() {
     let server = Server::new();
-    let (volume, a) = server.file().await;
+    let (volume, a) = server.file_with_single_record_packs(128 * 1024).await;
     let a = Arc::new(Mutex::new(a));
     let b = second(&volume, &server).await;
     let aid = a.lock().unwrap().base.body.id;

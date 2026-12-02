@@ -1,4 +1,5 @@
 //! Requires a disposable S3 bucket. Run explicitly with --ignored --test-threads=1.
+use cocryptfs::volume::WriterPolicy;
 use cocryptfs::{
     crypto,
     format::{
@@ -81,9 +82,11 @@ async fn offline_gc_reports_sweeps_and_preserves_live_data() {
         c.clone(),
         prefix.clone(),
         b"gc integration",
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -144,9 +147,11 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
         c.clone(),
         prefix.clone(),
         password,
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -155,9 +160,11 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
             c.clone(),
             prefix.clone(),
             password,
-            128 * 1024,
-            cocryptfs::volume::DEFAULT_PACK_SIZE,
-            4
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                parallelism: 4,
+                ..WriterPolicy::default()
+            }
         )
         .await
         .is_err()
@@ -168,9 +175,11 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
             prefix.clone(),
             b"wrong",
             None,
-            128 * 1024,
-            cocryptfs::volume::DEFAULT_PACK_SIZE,
-            4
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                parallelism: 4,
+                ..WriterPolicy::default()
+            }
         )
         .await
         .is_err()
@@ -192,9 +201,11 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
         prefix.clone(),
         password,
         None,
-        256 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 256 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -267,9 +278,10 @@ async fn partial_fsync_append_keeps_previously_committed_chunk_references() {
         connection(),
         prefix(),
         b"append test",
-        8 * 1024 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -318,9 +330,11 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
         c.clone(),
         prefix.clone(),
         password,
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -329,9 +343,11 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
         prefix.clone(),
         password,
         None,
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -340,9 +356,11 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
         prefix,
         password,
         None,
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -357,7 +375,7 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
     original.commit().await.unwrap();
     let snapshot = third.load(id).await.unwrap();
     let mut reader = third.file(snapshot.clone(), &cache).unwrap();
-    let pins = cocryptfs::volume::snapshots::Snapshots::new(third.clone());
+    let pins = cocryptfs::volume::inode_cache::InodeCache::new(third.clone());
     pins.pin(&snapshot);
     let mut a = first.file(first.load(id).await.unwrap(), &cache).unwrap();
     let mut b = second.file(second.load(id).await.unwrap(), &cache).unwrap();
@@ -395,9 +413,11 @@ async fn directory_lease_excludes_other_clients_until_release() {
         c.clone(),
         prefix.clone(),
         b"lease test",
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -406,9 +426,11 @@ async fn directory_lease_excludes_other_clients_until_release() {
         prefix.clone(),
         b"lease test",
         None,
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -417,9 +439,11 @@ async fn directory_lease_excludes_other_clients_until_release() {
         prefix,
         b"lease test",
         None,
-        128 * 1024,
-        cocryptfs::volume::DEFAULT_PACK_SIZE,
-        4,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 4,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();

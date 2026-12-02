@@ -8,11 +8,11 @@ struct Entry {
     latest: Arc<Loaded>,
     handles: usize,
 }
-pub struct Snapshots {
+pub struct InodeCache {
     volume: Arc<Volume>,
     entries: Mutex<HashMap<[u8; 16], Entry>>,
 }
-impl Snapshots {
+impl InodeCache {
     pub fn new(volume: Arc<Volume>) -> Self {
         Self {
             volume,
@@ -81,7 +81,7 @@ impl Snapshots {
                     Ok(None)
                 }
             });
-            if jobs.len() >= self.volume.parallelism {
+            if jobs.len() >= self.volume.writer.parallelism {
                 self.receive(&mut jobs).await;
             }
         }

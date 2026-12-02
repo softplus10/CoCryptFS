@@ -1,3 +1,4 @@
+use cocryptfs::volume::WriterPolicy;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
@@ -72,9 +73,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
             args.prefix,
             &password,
             args.slot.map(|id| *id.as_bytes()),
-            8 * 1024 * 1024,
-            cocryptfs::volume::DEFAULT_PACK_SIZE,
-            8,
+            WriterPolicy::default(),
         )
         .await?;
         let source = resolve(&volume, &source).await?;

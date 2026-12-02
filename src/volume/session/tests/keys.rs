@@ -10,9 +10,11 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
         connection.clone(),
         prefix.into(),
         b"first",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -34,9 +36,11 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
             prefix.into(),
             b"second",
             None,
-            128 * 1024,
-            crate::volume::DEFAULT_PACK_SIZE,
-            2
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                parallelism: 2,
+                ..WriterPolicy::default()
+            }
         )
         .await
         .is_err()
@@ -47,9 +51,11 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
             prefix.into(),
             password,
             Some(id),
-            128 * 1024,
-            crate::volume::DEFAULT_PACK_SIZE,
-            2,
+            WriterPolicy {
+                chunk_size: 128 * 1024,
+                parallelism: 2,
+                ..WriterPolicy::default()
+            },
         )
         .await
         .unwrap();
@@ -95,9 +101,11 @@ async fn multiple_keyslots_select_change_remove_and_preserve_existing_data() {
         prefix.into(),
         b"new",
         None,
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -120,9 +128,11 @@ async fn concurrent_header_edits_never_rebase_or_overwrite_a_winner() {
         c.clone(),
         "race/".into(),
         b"one",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -153,9 +163,11 @@ async fn restore_validates_identity_authentication_prefix_and_exact_destination_
         c.clone(),
         "restore/".into(),
         b"old",
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();
@@ -246,9 +258,11 @@ async fn restore_validates_identity_authentication_prefix_and_exact_destination_
         "restore/".into(),
         b"old",
         None,
-        128 * 1024,
-        crate::volume::DEFAULT_PACK_SIZE,
-        2,
+        WriterPolicy {
+            chunk_size: 128 * 1024,
+            parallelism: 2,
+            ..WriterPolicy::default()
+        },
     )
     .await
     .unwrap();

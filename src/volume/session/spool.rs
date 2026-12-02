@@ -196,7 +196,7 @@ impl SpoolStore {
             tasks.spawn(async move {
                 let memory = task_volume
                     .resources
-                    .work_memory(u64::from(chunk_len) * 3 + 256)?;
+                    .work_memory(resources::record_buffer_bytes(chunk_len))?;
                 let bytes = task_volume
                     .store
                     .get_data_range(
@@ -219,7 +219,7 @@ impl SpoolStore {
                 let plaintext = objects::open_record(&key, &context, &suite, chunk_len, &bytes)?;
                 Ok::<_, Error>((group, plaintext, memory))
             });
-            if tasks.len() >= volume.parallelism {
+            if tasks.len() >= volume.writer.parallelism {
                 self.receive_read(&mut tasks, working_memory, other_meta_count)
                     .await?;
             }
