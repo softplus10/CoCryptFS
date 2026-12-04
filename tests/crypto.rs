@@ -1,4 +1,4 @@
-use cocryptfs::{
+use simultafs::{
     crypto::{self, SecretKey, encryption as enc, kdf, naming, objects},
     format::{
         header::{Header, NamingConfig},
@@ -143,7 +143,7 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
         let name = uuid::Uuid::from_bytes([9; 16]).simple().to_string();
         let mut stored = Vec::new();
         for (index, plain) in [b"hello".as_slice(), b" world"].iter().enumerate() {
-            let context = cocryptfs::format::data_chunk::RecordContext {
+            let context = simultafs::format::data_chunk::RecordContext {
                 filesystem_id: &fs,
                 data_id: &config.extents[index].data.id,
                 object_key: &name,
@@ -200,7 +200,7 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
         for piece in &config.extents {
             let reader_data_key = SecretKey::from_bytes(piece.data.key);
             let len = piece.chunk_len;
-            let context = cocryptfs::format::data_chunk::RecordContext {
+            let context = simultafs::format::data_chunk::RecordContext {
                 filesystem_id: &fs,
                 data_id: &piece.data.id,
                 object_key: &name,
@@ -212,7 +212,7 @@ fn password_header_inode_chunk_and_sharing_roundtrip_with_cow() {
             plaintext.extend_from_slice(
                 &objects::open_record(&reader_data_key, &context, &suite, len, bytes).unwrap(),
             );
-            let swapped = cocryptfs::format::data_chunk::RecordContext {
+            let swapped = simultafs::format::data_chunk::RecordContext {
                 object_key: "swapped",
                 ..context
             };
@@ -282,7 +282,7 @@ fn domains_and_contexts_are_distinct() {
 fn untrusted_resource_requests_and_unknown_suites_are_rejected() {
     let mut p = params();
     p.memory_kib = u32::MAX;
-    let descriptor = cocryptfs::format::header::Algorithm::from_parameters(1, 1, &p).unwrap();
+    let descriptor = simultafs::format::header::Algorithm::from_parameters(1, 1, &p).unwrap();
     assert!(kdf::argon2id::derive(b"password", &descriptor).is_err());
     assert!(enc::algorithm(999).is_err());
     let mut a = enc::algorithm(1).unwrap();
@@ -394,7 +394,7 @@ fn keyslot_lifecycle_preserves_keys_and_authenticates_the_complete_slot_list() {
         tampered.keyslots.swap(0, 1);
         assert!(objects::unlock_header(&tampered, b"one", &first).is_err());
         let mut full = header.clone();
-        while full.keyslots.len() < cocryptfs::format::header::MAX_KEYSLOTS {
+        while full.keyslots.len() < simultafs::format::header::MAX_KEYSLOTS {
             let mut slot = header.keyslots[0].clone();
             slot.id = crypto::random_uuid().unwrap();
             full.keyslots.push(slot);
@@ -405,7 +405,7 @@ fn keyslot_lifecycle_preserves_keys_and_authenticates_the_complete_slot_list() {
 
 #[test]
 fn packed_records_authenticate_nonce_position_data_id_name_and_length_for_both_suites() {
-    use cocryptfs::format::data_chunk::RecordContext;
+    use simultafs::format::data_chunk::RecordContext;
     let fs = [1; 16];
     let owner = [2; 16];
     let other = [3; 16];

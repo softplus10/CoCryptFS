@@ -3,7 +3,7 @@ use super::{
     password_input,
 };
 use clap::Args as ClapArgs;
-use cocryptfs::{storage::s3::ConnectionError, volume::HeaderSession};
+use simultafs::{storage::s3::ConnectionError, volume::HeaderSession};
 use std::path::PathBuf;
 
 #[derive(ClapArgs)]

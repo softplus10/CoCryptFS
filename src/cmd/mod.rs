@@ -1,4 +1,4 @@
-//! Command-line parsing and command execution for the cocryptfs binary.
+//! Command-line parsing and command execution for the simultafs binary.
 mod add_key;
 mod args;
 mod change_key;
@@ -16,12 +16,12 @@ mod s3;
 mod snapshot;
 
 use clap::{Parser, Subcommand};
-use cocryptfs::storage::s3::ConnectionError;
+use simultafs::storage::s3::ConnectionError;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "CoCryptFS: client-side encrypted filesystem with multi-client access"
+    about = "SimultaFS: client-side encrypted filesystem with multi-client access"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn format_and_mount_accept_independent_pack_sizes() {
         for command in ["format", "mount"] {
-            let mut args = vec!["cocryptfs", command, "--bucket", "b"];
+            let mut args = vec!["simultafs", command, "--bucket", "b"];
             if command == "mount" {
                 args.extend(["/mnt", "--cache-dir", "/cache"]);
             }
@@ -101,14 +101,14 @@ mod tests {
             args.extend(["--chunk-size", "131072", "--pack-size", "524288"]);
             assert!(Cli::try_parse_from(args).is_ok());
         }
-        let cli = Cli::try_parse_from(["cocryptfs", "format", "--bucket", "b"]).unwrap();
+        let cli = Cli::try_parse_from(["simultafs", "format", "--bucket", "b"]).unwrap();
         let Command::Format(args) = cli.command else {
             panic!()
         };
-        assert_eq!(args.pack_size, cocryptfs::volume::DEFAULT_PACK_SIZE);
+        assert_eq!(args.pack_size, simultafs::volume::DEFAULT_PACK_SIZE);
 
         let cli = Cli::try_parse_from([
-            "cocryptfs",
+            "simultafs",
             "format",
             "--bucket",
             "b",
@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn clone_requires_source_and_destination_in_one_volume() {
         let cli = Cli::try_parse_from([
-            "cocryptfs",
+            "simultafs",
             "clone",
             "dir/source",
             "dir/copy",
@@ -139,10 +139,10 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::Clone(_)));
-        assert!(Cli::try_parse_from(["cocryptfs", "clone", "source", "--bucket", "b"]).is_err());
+        assert!(Cli::try_parse_from(["simultafs", "clone", "source", "--bucket", "b"]).is_err());
         assert!(
             Cli::try_parse_from([
-                "cocryptfs",
+                "simultafs",
                 "clone",
                 "source",
                 "copy",
@@ -154,7 +154,7 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from([
-                "cocryptfs",
+                "simultafs",
                 "clone",
                 "source",
                 "copy",
@@ -175,7 +175,7 @@ mod tests {
             vec!["delete", "saved"],
             vec!["restore", "saved", "copy"],
         ] {
-            let args: Vec<_> = ["cocryptfs", "snapshot", "--bucket", "b"]
+            let args: Vec<_> = ["simultafs", "snapshot", "--bucket", "b"]
                 .into_iter()
                 .chain(operation)
                 .collect();
@@ -193,7 +193,7 @@ mod tests {
         ] {
             assert!(
                 Cli::try_parse_from(
-                    ["cocryptfs", "snapshot", "--bucket", "b"]
+                    ["simultafs", "snapshot", "--bucket", "b"]
                         .into_iter()
                         .chain(operation)
                 )
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn mount_selects_the_s3_filesystem_and_requires_a_cache_directory() {
         let cli = Cli::try_parse_from([
-            "cocryptfs",
+            "simultafs",
             "mount",
             "/mnt",
             "--bucket",
@@ -216,7 +216,7 @@ mod tests {
         .unwrap();
         assert!(matches!(cli.command, Command::Mount(_)));
 
-        let error = Cli::try_parse_from(["cocryptfs", "mount", "/mnt", "--bucket", "test-bucket"])
+        let error = Cli::try_parse_from(["simultafs", "mount", "/mnt", "--bucket", "test-bucket"])
             .err()
             .expect("S3 mounts require --cache-dir");
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
@@ -225,20 +225,20 @@ mod tests {
 
     #[test]
     fn mount_test_selects_the_development_filesystem_without_s3_arguments() {
-        let cli = Cli::try_parse_from(["cocryptfs", "mount_test", "/mnt"]).unwrap();
+        let cli = Cli::try_parse_from(["simultafs", "mount_test", "/mnt"]).unwrap();
         assert!(matches!(cli.command, Command::MountTest(_)));
     }
 
     #[test]
     fn gc_deletion_still_requires_explicit_offline_mode() {
-        let error = Cli::try_parse_from(["cocryptfs", "gc", "--bucket", "test-bucket", "--delete"])
+        let error = Cli::try_parse_from(["simultafs", "gc", "--bucket", "test-bucket", "--delete"])
             .err()
             .expect("GC deletion requires --offline");
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         assert!(error.to_string().contains("--offline"));
 
         let cli = Cli::try_parse_from([
-            "cocryptfs",
+            "simultafs",
             "gc",
             "--bucket",
             "test-bucket",
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn capacity_is_display_only_and_delta_usage_is_unavailable() {
         let mount = [
-            "cocryptfs",
+            "simultafs",
             "mount",
             "/mnt",
             "--bucket",
@@ -264,7 +264,7 @@ mod tests {
         assert!(Cli::try_parse_from(mount.into_iter().chain(["--usage-mode", "delta"])).is_err());
         assert!(
             Cli::try_parse_from([
-                "cocryptfs",
+                "simultafs",
                 "usage-checkpoint",
                 "--bucket",
                 "b",
@@ -279,17 +279,17 @@ mod tests {
         let slot = "7fe5dd55-4941-4ceb-a1f7-a5b03256c812";
         for command in ["add-key", "change-key"] {
             assert!(
-                Cli::try_parse_from(["cocryptfs", command, "--bucket", "b", "--slot", slot])
+                Cli::try_parse_from(["simultafs", command, "--bucket", "b", "--slot", slot])
                     .is_ok()
             );
             assert!(
-                Cli::try_parse_from(["cocryptfs", command, "--bucket", "b", "--slot", "bad"])
+                Cli::try_parse_from(["simultafs", command, "--bucket", "b", "--slot", "bad"])
                     .is_err()
             );
         }
-        assert!(Cli::try_parse_from(["cocryptfs", "change-password", "--bucket", "b"]).is_err());
+        assert!(Cli::try_parse_from(["simultafs", "change-password", "--bucket", "b"]).is_err());
         let arguments = [
-            "cocryptfs",
+            "simultafs",
             "header-restore",
             "--bucket",
             "b",
@@ -304,7 +304,7 @@ mod tests {
         assert!(Cli::try_parse_from(arguments.into_iter().chain(["--offline"])).is_ok());
         assert!(
             Cli::try_parse_from([
-                "cocryptfs",
+                "simultafs",
                 "inspect",
                 "--bucket",
                 "b",

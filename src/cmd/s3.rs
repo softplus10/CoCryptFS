@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use clap::Subcommand;
-use cocryptfs::storage::s3::{Connection, ConnectionError};
+use simultafs::storage::s3::{Connection, ConnectionError};
 
 use super::args::{S3Args, connection};
 

@@ -1,7 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use clap::Args;
-use cocryptfs::storage::s3::{Connection, ConnectionConfig, ConnectionError};
+use simultafs::storage::s3::{Connection, ConnectionConfig, ConnectionError};
 
 #[derive(Args)]
 pub(super) struct S3Args {
@@ -28,23 +28,23 @@ pub(super) struct VolumeArgs {
     #[arg(long, default_value = "cocryptfs/")]
     pub(super) prefix: String,
     /// Password file; omit for hidden terminal input. A trailing LF/CRLF is removed.
-    #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
+    #[arg(long, env = "SIMULTAFS_PASSWORD_FILE")]
     pub(super) password_file: Option<PathBuf>,
     /// Plaintext bytes per independently authenticated/readable data record.
-    #[arg(long, default_value_t = cocryptfs::volume::DEFAULT_CHUNK_SIZE)]
+    #[arg(long, default_value_t = simultafs::volume::DEFAULT_CHUNK_SIZE)]
     pub(super) chunk_size: usize,
     /// Plaintext target per S3 data pack, between chunk-size and 64 MiB.
-    #[arg(long, default_value_t = cocryptfs::volume::DEFAULT_PACK_SIZE)]
+    #[arg(long, default_value_t = simultafs::volume::DEFAULT_PACK_SIZE)]
     pub(super) pack_size: usize,
-    #[arg(long, default_value_t = cocryptfs::volume::WriterPolicy::default().parallelism)]
+    #[arg(long, default_value_t = simultafs::volume::WriterPolicy::default().parallelism)]
     pub(super) parallelism: usize,
     /// Test/development setup only: explicitly create a missing bucket at format.
     #[arg(long)]
     pub(super) create_bucket: bool,
 }
 impl VolumeArgs {
-    pub(super) fn writer_policy(&self) -> cocryptfs::volume::WriterPolicy {
-        cocryptfs::volume::WriterPolicy {
+    pub(super) fn writer_policy(&self) -> simultafs::volume::WriterPolicy {
+        simultafs::volume::WriterPolicy {
             chunk_size: self.chunk_size,
             pack_size: self.pack_size,
             parallelism: self.parallelism,
@@ -69,7 +69,7 @@ pub(super) struct KeyArgs {
     pub(super) s3: S3Args,
     #[arg(long, default_value = "cocryptfs/")]
     pub(super) prefix: String,
-    #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
+    #[arg(long, env = "SIMULTAFS_PASSWORD_FILE")]
     pub(super) password_file: Option<PathBuf>,
     /// Keyslot UUID. Required when the header has more than one slot.
     #[arg(long)]

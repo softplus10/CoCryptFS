@@ -1,8 +1,8 @@
 use std::{os::unix::fs::MetadataExt, path::PathBuf};
 
 use clap::Args as ClapArgs;
-use cocryptfs::storage::s3::ConnectionError;
 use fuser::{Config, MountOption};
+use simultafs::storage::s3::ConnectionError;
 
 use crate::handlers;
 
@@ -24,8 +24,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
 
     let mut config = Config::default();
     config.mount_options = vec![
-        MountOption::FSName("cocryptfs".into()),
-        MountOption::Subtype("cocryptfs".into()),
+        MountOption::FSName("simultafs".into()),
+        MountOption::Subtype("simultafs".into()),
         MountOption::RO,
         MountOption::DefaultPermissions,
         MountOption::NoDev,

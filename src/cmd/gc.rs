@@ -1,8 +1,8 @@
-use cocryptfs::volume::WriterPolicy;
+use simultafs::volume::WriterPolicy;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use cocryptfs::storage::s3::ConnectionError;
+use simultafs::storage::s3::ConnectionError;
 
 use super::{
     args::{S3Args, connection},
@@ -18,7 +18,7 @@ pub(super) struct Args {
     /// Keyslot UUID; required for volumes with multiple slots.
     #[arg(long)]
     slot: Option<uuid::Uuid>,
-    #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
+    #[arg(long, env = "SIMULTAFS_PASSWORD_FILE")]
     password_file: Option<PathBuf>,
     /// Delete unreachable objects instead of reporting only.
     #[arg(long, requires = "offline")]
@@ -44,7 +44,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     let password = password_input::read(password_file.as_deref(), "Volume password: ", false)?;
     let max_objects = usize::try_from(max_objects)?;
     let report = tokio::runtime::Runtime::new()?.block_on(async {
-        let volume = cocryptfs::volume::Volume::open(
+        let volume = simultafs::volume::Volume::open(
             connection(s3)?,
             prefix,
             &password,
@@ -53,7 +53,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         )
         .await?;
         volume
-            .collect_garbage(cocryptfs::volume::GcOptions {
+            .collect_garbage(simultafs::volume::GcOptions {
                 delete,
                 max_objects,
             })

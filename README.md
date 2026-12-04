@@ -1,8 +1,16 @@
-# CoCryptFS
+# SimultaFS
 
 Client-side encrypted filesystem with concurrent multi-client access. **Early development.**
 
-CoCryptFS is a Rust/FUSE filesystem targeting shared, S3-compatible object storage.
+Formerly CoCryptFS. The binary and Rust crate are now `simultafs`; password-file
+configuration uses `SIMULTAFS_PASSWORD_FILE` (the former
+`COCRYPTFS_PASSWORD_FILE` variable is no longer read). The default S3 prefix
+remains `cocryptfs/` so existing volumes remain at the same location; use
+`--prefix` to choose another. Stored format magic, cryptographic domain labels
+and independent test vectors retain their original identifiers. Historical
+benchmark reports retain the names used when they were recorded.
+
+SimultaFS is a Rust/FUSE filesystem targeting shared, S3-compatible object storage.
 The experimental `format` / `mount` commands provide encrypted S3-backed
 file and directory operations, fsync commits and remount persistence. The
 `mount_test` command remains a read-only development scaffold. See the
@@ -29,7 +37,7 @@ the [mapping contract](docs/memory-mapping.md) for durability and remote conflic
 
 ## Development environment
 
-Use Linux, Rust stable, a C linker, and the FUSE 3 runtime. CoCryptFS uses `fuser`'s
+Use Linux, Rust stable, a C linker, and the FUSE 3 runtime. SimultaFS uses `fuser`'s
 pure Rust mount implementation; libfuse development headers are not required.
 
 ```sh
@@ -67,9 +75,9 @@ For S3-compatible providers supporting Signature Version 4, set `S3_ACCESS_KEY_I
 `S3_SECRET_ACCESS_KEY` to the credentials issued by that provider. Set
 `S3_SESSION_TOKEN` as well when using temporary credentials. Both keys must be
 provided together; incomplete or empty values are rejected. Credentials are not
-accepted as CLI arguments or stored by CoCryptFS. Do not commit credentials.
+accepted as CLI arguments or stored by SimultaFS. Do not commit credentials.
 
-Only these explicit S3 credentials are used. CoCryptFS does not load AWS profiles,
+Only these explicit S3 credentials are used. SimultaFS does not load AWS profiles,
 SSO, workload roles, or instance metadata, and it ignores `AWS_*` credentials.
 The AWS SDK is used as an S3 protocol client; no AWS account is needed for
 non-AWS providers.
@@ -175,13 +183,13 @@ by UUID; a single slot is selected automatically.
 
 With the S3 connection environment already configured:
 
-Run `cocryptfs change-key --prefix test/` to enter the current and new passwords
+Run `simultafs change-key --prefix test/` to enter the current and new passwords
 with terminal echo disabled. New passwords are entered twice. `format`,
 `mount`, and `gc` also prompt when `--password-file` (or
-`COCRYPTFS_PASSWORD_FILE`) is omitted. For unattended use, provide password files:
+`SIMULTAFS_PASSWORD_FILE`) is omitted. For unattended use, provide password files:
 
 ```sh
-cocryptfs change-key --prefix test/ \
+simultafs change-key --prefix test/ \
   --password-file /private/old-password \
   --new-password-file /private/new-password
 ```
@@ -205,7 +213,7 @@ format and cryptographic implementation groups.
 
 The [writeback contract](docs/writeback.md) defines background upload during writes,
 partial fsync and append, retained errors, asynchronous close and shutdown drain. No stored format
-change is required. Public S3 transport types now live under `cocryptfs::storage::s3`. The
+change is required. Public S3 transport types now live under `simultafs::storage::s3`. The
 [streaming writeback validation](docs/benchmarks/writeback-2026-11-25.md) records
 mid-stream fsync/close checks, fault injection and a mounted 10 GiB run.
 
@@ -232,7 +240,7 @@ disk I/O. Results measure CPU/allocation costs, not NAS throughput.
 - Client-side encryption of object names and contents.
 
 Rename, rmdir, hard links, symlinks and object-free sparse ranges are implemented.
-Whole-file [COW clones](docs/copy-on-write.md) use `cocryptfs clone SOURCE DESTINATION`
+Whole-file [COW clones](docs/copy-on-write.md) use `simultafs clone SOURCE DESTINATION`
 within one volume, reusing committed data records with private inode keys/index pages.
 Cross-directory rename is destination-first rather than atomic across directories.
 Master-key lifecycle workflows and online orphan/inode reclamation remain separate work. Interrupted

@@ -1,12 +1,12 @@
 # Whole-file copy-on-write clones
 
-`cocryptfs clone SOURCE DESTINATION` creates a regular file in the same volume,
+`simultafs clone SOURCE DESTINATION` creates a regular file in the same volume,
 sharing the source's committed immutable data records. Both paths are relative
 to the volume root; one leading `/` is accepted. For example, with the usual S3
 connection environment configured:
 
 ```sh
-cocryptfs clone documents/source.bin documents/copy.bin \
+simultafs clone documents/source.bin documents/copy.bin \
   --prefix test/ --password-file /private/password
 ```
 
@@ -52,7 +52,7 @@ or truncated bytes outside that slice. A future grant builder must use the
 preparation path rather than handing out such source capabilities directly:
 
 ```sh
-cocryptfs clone documents/source.bin documents/share.bin --for-share \
+simultafs clone documents/source.bin documents/share.bin --for-share \
   --cache-dir /private/share-cache --prefix test/ --password-file /private/password
 ```
 

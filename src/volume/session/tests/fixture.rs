@@ -121,7 +121,7 @@ impl Server {
             }
         });
         let cache = std::env::temp_dir().join(format!(
-            "cocryptfs-pipeline-{:x}",
+            "simultafs-pipeline-{:x}",
             u128::from_le_bytes(crypto::random_array().unwrap())
         ));
         Self {

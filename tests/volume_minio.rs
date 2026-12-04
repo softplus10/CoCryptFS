@@ -1,6 +1,6 @@
 //! Requires a disposable S3 bucket. Run explicitly with --ignored --test-threads=1.
-use cocryptfs::volume::WriterPolicy;
-use cocryptfs::{
+use simultafs::volume::WriterPolicy;
+use simultafs::{
     crypto,
     format::{
         directory::{Directory, Entry},
@@ -75,7 +75,7 @@ async fn conditional_put_rejects_stale_versions() {
 #[tokio::test]
 #[ignore = "requires a disposable real S3/MinIO bucket"]
 async fn offline_gc_reports_sweeps_and_preserves_live_data() {
-    use cocryptfs::volume::GcOptions;
+    use simultafs::volume::GcOptions;
     let c = connection();
     let prefix = prefix();
     let volume = Volume::format(
@@ -95,7 +95,7 @@ async fn offline_gc_reports_sweeps_and_preserves_live_data() {
         .await
         .unwrap();
     let id = loaded.body.id;
-    let cache = std::env::temp_dir().join(format!("cocryptfs-gc-{}", std::process::id()));
+    let cache = std::env::temp_dir().join(format!("simultafs-gc-{}", std::process::id()));
     let mut file = volume.file(loaded, &cache).unwrap();
     file.write(0, &vec![7; 150_000]).await.unwrap();
     file.commit().await.unwrap();
@@ -184,7 +184,7 @@ async fn persistence_cow_sparse_truncate_conflicts_and_directory_merge() {
         .await
         .is_err()
     );
-    let cache = std::env::temp_dir().join(format!("cocryptfs-test-{}", std::process::id()));
+    let cache = std::env::temp_dir().join(format!("simultafs-test-{}", std::process::id()));
     let loaded = volume
         .create(volume.root, "data", inode::FILE)
         .await
@@ -285,7 +285,7 @@ async fn partial_fsync_append_keeps_previously_committed_chunk_references() {
     )
     .await
     .unwrap();
-    let cache = std::env::temp_dir().join(format!("cocryptfs-append-{}", std::process::id()));
+    let cache = std::env::temp_dir().join(format!("simultafs-append-{}", std::process::id()));
     let loaded = volume
         .create(volume.root, "append", inode::FILE)
         .await
@@ -364,7 +364,7 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
     )
     .await
     .unwrap();
-    let cache = std::env::temp_dir().join(format!("cocryptfs-merge-{}", std::process::id()));
+    let cache = std::env::temp_dir().join(format!("simultafs-merge-{}", std::process::id()));
     let loaded = first
         .create(first.root, "shared", inode::FILE)
         .await
@@ -375,7 +375,7 @@ async fn three_clients_merge_disjoint_slices_and_validate_reader_snapshot() {
     original.commit().await.unwrap();
     let snapshot = third.load(id).await.unwrap();
     let mut reader = third.file(snapshot.clone(), &cache).unwrap();
-    let pins = cocryptfs::volume::inode_cache::InodeCache::new(third.clone());
+    let pins = simultafs::volume::inode_cache::InodeCache::new(third.clone());
     pins.pin(&snapshot);
     let mut a = first.file(first.load(id).await.unwrap(), &cache).unwrap();
     let mut b = second.file(second.load(id).await.unwrap(), &cache).unwrap();
@@ -482,7 +482,7 @@ fn key_administration_cli_roundtrip_and_private_header_backups() {
         process::{Command, Output},
     };
     let directory = std::env::temp_dir().join(format!(
-        "cocryptfs-key-cli-{}",
+        "simultafs-key-cli-{}",
         uuid::Uuid::from_bytes(crypto::random_uuid().unwrap())
     ));
     fs::create_dir(&directory).unwrap();
@@ -509,7 +509,7 @@ fn key_administration_cli_roundtrip_and_private_header_backups() {
     }
     let prefix = prefix();
     let call = |command: &str, args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_cocryptfs"))
+        Command::new(env!("CARGO_BIN_EXE_simultafs"))
             .arg(command)
             .args(["--prefix", &prefix])
             .args(args)

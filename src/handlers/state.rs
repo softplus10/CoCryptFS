@@ -3,13 +3,13 @@ pub(super) use super::{
     handles::{DirCursor, HandleTable, Session},
     inodes::{InodeTable, Node},
 };
-use cocryptfs::{
+use fuser::*;
+use simultafs::{
     format::{directory::Entry, inode, metadata::Metadata},
     volume::{
         Error, Loaded, Volume, inode_cache::InodeCache, resources::Memory, writeback::Writeback,
     },
 };
-use fuser::*;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},

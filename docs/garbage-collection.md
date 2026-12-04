@@ -1,16 +1,16 @@
 # Offline object inspection and collection
 
-`cocryptfs gc` reports reachable and unreferenced objects in one volume prefix.
+`simultafs gc` reports reachable and unreferenced objects in one volume prefix.
 It does not repair namespace operations, replay writes, restore open files, or
 change any live inode/header. It adds no journal, remote counter, or service.
 
 ```sh
 # Use the same S3 environment as format/mount. Reporting performs no DELETE.
-cocryptfs gc --prefix test/ --password-file /private/password
+simultafs gc --prefix test/ --password-file /private/password
 
 # First stop ALL clients of this volume, including mappings and upload workers.
 # Keep them stopped until the command finishes.
-cocryptfs gc --prefix test/ --password-file /private/password --offline --delete
+simultafs gc --prefix test/ --password-file /private/password --offline --delete
 ```
 
 `--offline` asserts that the operator has stopped every client; it does not stop
@@ -49,7 +49,7 @@ the object. Offline operation remains a necessary precondition.
 
 Each volume must own its prefix exclusively. The header is always retained.
 Unreferenced direct children named with exactly 64 lowercase hexadecimal digits
-and `packs/<32 lowercase hex digits>` keys are reserved CoCryptFS objects and are
+and `packs/<32 lowercase hex digits>` keys are reserved SimultaFS objects and are
 eligible for deletion. Other keys, including other nested prefixes and unrelated
 readable names, are reported as ignored and kept.
 The collector does not decrypt unreachable inode objects before removing them.

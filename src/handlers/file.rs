@@ -2,12 +2,12 @@
 // These signatures intentionally mirror the FUSE callbacks.
 #![allow(clippy::too_many_arguments)]
 use super::state::*;
-use cocryptfs::{
+use fuser::*;
+use simultafs::{
     format::metadata::Timestamp,
     format::{directory::Entry, inode},
     volume::{Error, MetadataUpdate},
 };
-use fuser::*;
 use std::ffi::OsStr;
 use std::time::SystemTime;
 impl S3Filesystem {
@@ -49,7 +49,7 @@ impl S3Filesystem {
                     p.id,
                     name,
                     inode::FILE,
-                    cocryptfs::format::metadata::Metadata::new(
+                    simultafs::format::metadata::Metadata::new(
                         owner.uid,
                         owner.gid,
                         (mode & !umask & 0o7777) as u16,

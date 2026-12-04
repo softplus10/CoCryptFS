@@ -8,7 +8,7 @@ All integers in the 16-byte framing prefix are little endian:
 magic[8] | version:u16 | flags:u16=0 | payload_length:u32 | Postcard payload
 ```
 
-Frame magic uses `COCFS` as the compact CoCryptFS prefix, preserving the fixed
+Frame magic retains `COCFS` from the former CoCryptFS name, preserving the fixed
 eight-byte field. Magic is `COCFSHDR` for Header and `COCFSCFG` for decrypted
 ProtectedConfig.
 Canonical Postcard encoding is required, including no trailing bytes. Struct

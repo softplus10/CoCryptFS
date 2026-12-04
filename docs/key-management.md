@@ -10,9 +10,9 @@ an alias.
 ## Inspection and slot selection
 
 ```sh
-cocryptfs inspect --prefix test/
-cocryptfs inspect --prefix test/ --id-only
-cocryptfs inspect --prefix test/ --verify --password-file /private/password
+simultafs inspect --prefix test/
+simultafs inspect --prefix test/ --id-only
+simultafs inspect --prefix test/ --verify --password-file /private/password
 ```
 
 Default inspection prints only public header metadata: format version, volume
@@ -34,11 +34,11 @@ file/TTY input policy; it does not select a slot.
 With UUIDs obtained from `inspect`:
 
 ```sh
-cocryptfs add-key --prefix test/ --slot "$EXISTING_SLOT" \
+simultafs add-key --prefix test/ --slot "$EXISTING_SLOT" \
   --password-file /private/current --new-password-file /private/recovery
-cocryptfs change-key --prefix test/ --slot "$RECOVERY_SLOT" \
+simultafs change-key --prefix test/ --slot "$RECOVERY_SLOT" \
   --password-file /private/recovery --new-password-file /private/new-recovery
-cocryptfs remove-key --prefix test/ --slot "$RECOVERY_SLOT" \
+simultafs remove-key --prefix test/ --slot "$RECOVERY_SLOT" \
   --password-file /private/new-recovery --target-slot "$EXISTING_SLOT"
 ```
 
@@ -60,7 +60,7 @@ access, not limited user permissions.
 ## Header backup and restore
 
 ```sh
-cocryptfs header-backup --prefix test/ --output /private/test.header
+simultafs header-backup --prefix test/ --output /private/test.header
 ```
 
 This saves the exact encrypted header bytes to a new local file, created with
@@ -74,7 +74,7 @@ completion. The `--offline` flag is an assertion by the operator, not a remote
 lock or an automatic check. Supply the volume ID from a trusted record:
 
 ```sh
-cocryptfs header-restore --prefix test/ --input /private/test.header \
+simultafs header-restore --prefix test/ --input /private/test.header \
   --expected-id "$VOLUME_ID" --expected-etag "$CURRENT_HEADER_ETAG" \
   --password-file /private/backup-password --offline
 ```

@@ -1,4 +1,4 @@
-use cocryptfs::format::file_index::*;
+use simultafs::format::file_index::*;
 fn child() -> Child {
     Child {
         first: 0,
@@ -18,7 +18,7 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
             record_offset: 0,
             chunk_offset: 0,
             chunk_len: 10,
-            data: cocryptfs::format::inode::DataContext {
+            data: simultafs::format::inode::DataContext {
                 id: [8; 16],
                 key: [9; 32],
             },
@@ -86,7 +86,7 @@ fn file_index_summaries_reject_impossible_layouts_and_old_inode_v6() {
         .split_whitespace()
         .map(|s| u8::from_str_radix(s, 16).unwrap())
         .collect();
-    assert!(cocryptfs::format::inode::InodeBody::decode(&old).is_err());
+    assert!(simultafs::format::inode::InodeBody::decode(&old).is_err());
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
                 record_offset: 3,
                 chunk_offset,
                 chunk_len,
-                data: cocryptfs::format::inode::DataContext {
+                data: simultafs::format::inode::DataContext {
                     id: [8; 16],
                     key: [9; 32],
                 },
@@ -117,7 +117,7 @@ fn slice_index_records_validate_source_bounds_and_reject_old_pages() {
     old[8..10].copy_from_slice(&1u16.to_le_bytes());
     assert!(matches!(
         Page::decode(&old),
-        Err(cocryptfs::format::header::FormatError::UnsupportedVersion(
+        Err(simultafs::format::header::FormatError::UnsupportedVersion(
             1
         ))
     ));

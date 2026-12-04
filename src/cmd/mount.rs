@@ -1,8 +1,8 @@
 use std::{path::PathBuf, time::Duration};
 
 use clap::Args as ClapArgs;
-use cocryptfs::storage::s3::ConnectionError;
 use fuser::{Config, MountOption};
+use simultafs::storage::s3::ConnectionError;
 
 use super::{
     args::{VolumeArgs, connection},
@@ -78,7 +78,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         return Err("cache directory must be outside mountpoint".into());
     }
     let runtime = tokio::runtime::Runtime::new()?;
-    let volume = runtime.block_on(cocryptfs::volume::Volume::open(
+    let volume = runtime.block_on(simultafs::volume::Volume::open(
         connection(args.s3)?.with_request_limit(s3_requests)?,
         args.prefix,
         &password_input::read(args.password_file.as_deref(), "Volume password: ", false)?,
@@ -87,7 +87,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     ))?;
     volume
         .resources
-        .configure(cocryptfs::volume::resources::Limits {
+        .configure(simultafs::volume::resources::Limits {
             memory_bytes: memory_mib
                 .checked_mul(1024 * 1024)
                 .ok_or("memory limit overflow")?,
@@ -111,8 +111,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         config.acl = fuser::SessionACL::All;
     }
     config.mount_options = vec![
-        MountOption::FSName("cocryptfs-s3".into()),
-        MountOption::Subtype("cocryptfs".into()),
+        MountOption::FSName("simultafs-s3".into()),
+        MountOption::Subtype("simultafs".into()),
         MountOption::RW,
         MountOption::NoAtime,
         MountOption::DefaultPermissions,

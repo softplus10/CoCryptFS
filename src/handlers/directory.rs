@@ -2,11 +2,11 @@
 // These signatures intentionally mirror the FUSE callbacks.
 #![allow(clippy::too_many_arguments)]
 use super::state::*;
-use cocryptfs::{
+use fuser::*;
+use simultafs::{
     format::{directory::Entry, inode},
     volume::Error,
 };
-use fuser::*;
 use std::ffi::OsStr;
 // Let a file manager consume attributes delivered by READDIRPLUS. A zero TTL
 // would expire them before its immediately following stat and repeat the GETs.
@@ -52,7 +52,7 @@ impl S3Filesystem {
                     p.id,
                     name,
                     inode::DIRECTORY,
-                    cocryptfs::format::metadata::Metadata::new(
+                    simultafs::format::metadata::Metadata::new(
                         owner.uid,
                         owner.gid,
                         (mode & !umask & 0o7777) as u16,

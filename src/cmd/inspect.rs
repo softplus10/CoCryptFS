@@ -3,7 +3,7 @@ use super::{
     password_input,
 };
 use clap::Args as ClapArgs;
-use cocryptfs::{
+use simultafs::{
     crypto::kdf::argon2id, format::header, storage::s3::ConnectionError, volume::HeaderSession,
 };
 

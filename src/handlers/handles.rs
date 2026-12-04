@@ -1,6 +1,6 @@
 //! Open file/directory handle table and per-inode working-session registry.
-use cocryptfs::volume::{Error, FileSession, resources::Memory};
 use fuser::{FileHandle, INodeNo};
+use simultafs::volume::{Error, FileSession, resources::Memory};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},

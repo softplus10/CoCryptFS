@@ -54,7 +54,7 @@ fn run_usage(pages: Vec<String>, max_objects: usize) -> (Output, Vec<String>) {
         }
         requests
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_cocryptfs"))
+    let output = Command::new(env!("CARGO_BIN_EXE_simultafs"))
         .args([
             "s3",
             "usage",

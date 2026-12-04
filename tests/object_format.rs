@@ -1,4 +1,4 @@
-use cocryptfs::{
+use simultafs::{
     crypto::encryption,
     format::{
         data_chunk::DataChunkObject,
@@ -120,7 +120,7 @@ fn slice_bounds_and_reference_limits_are_checked_on_decode_too() {
         (
             5,
             0,
-            cocryptfs::format::data_chunk::MAX_CHUNK_PLAINTEXT as u32 + 1,
+            simultafs::format::data_chunk::MAX_CHUNK_PLAINTEXT as u32 + 1,
         ),
     ] {
         let mut c = chunks();
@@ -320,7 +320,7 @@ fn v3_is_explicitly_rejected_after_metadata_schema_change() {
 }
 #[test]
 fn metadata_and_pre_epoch_times_roundtrip_and_are_validated() {
-    use cocryptfs::format::metadata::{Metadata, Timestamp};
+    use simultafs::format::metadata::{Metadata, Timestamp};
     let time = std::time::UNIX_EPOCH - std::time::Duration::new(5, 123);
     let ts = Timestamp::from_system_time(time).unwrap();
     assert_eq!(ts.to_system_time().unwrap(), time);
@@ -337,7 +337,7 @@ fn metadata_and_pre_epoch_times_roundtrip_and_are_validated() {
 
 #[test]
 fn lease_is_directory_only_and_previous_inode_schema_is_rejected() {
-    use cocryptfs::format::metadata::Timestamp;
+    use simultafs::format::metadata::Timestamp;
     let mut b = body();
     b.lease = Some(DirectoryLease {
         owner: [8; 16],

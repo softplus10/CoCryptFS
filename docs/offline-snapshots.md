@@ -12,20 +12,20 @@ options belong before the snapshot subcommand:
 
 ```sh
 # First fsync and cleanly unmount ALL clients, including mappings/upload workers.
-cocryptfs snapshot --prefix test/ --password-file /private/password create before-update --offline
-cocryptfs snapshot --prefix test/ --password-file /private/password list
+simultafs snapshot --prefix test/ --password-file /private/password create before-update --offline
+simultafs snapshot --prefix test/ --password-file /private/password list
 
 # Read saved metadata/data through the CLI, without making a writable mount.
-cocryptfs snapshot --prefix test/ --password-file /private/password ls before-update /
-cocryptfs snapshot --prefix test/ --password-file /private/password cat before-update documents/file.bin \
+simultafs snapshot --prefix test/ --password-file /private/password ls before-update /
+simultafs snapshot --prefix test/ --password-file /private/password cat before-update documents/file.bin \
   --cache-dir /private/snapshot-cache > recovered.bin
 
 # With ALL clients stopped, recover the saved tree into a NEW directory.
-cocryptfs snapshot --prefix test/ --password-file /private/password restore before-update recovered --offline
+simultafs snapshot --prefix test/ --password-file /private/password restore before-update recovered --offline
 
 # Remove the catalog entry; actual reclamation happens in a later offline GC.
-cocryptfs snapshot --prefix test/ --password-file /private/password delete before-update --offline
-cocryptfs gc --prefix test/ --password-file /private/password --offline --delete
+simultafs snapshot --prefix test/ --password-file /private/password delete before-update --offline
+simultafs gc --prefix test/ --password-file /private/password --offline --delete
 ```
 
 Omitting `--password-file` prompts privately. `--slot UUID` selects one of multiple

@@ -1,4 +1,4 @@
-use cocryptfs::format::{
+use simultafs::format::{
     header::{Algorithm, FormatError, SealedRegion},
     metadata::Timestamp,
     snapshot::{Catalog, CatalogObject, MAX_SNAPSHOTS, SnapshotInfo},

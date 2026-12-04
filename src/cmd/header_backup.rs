@@ -1,6 +1,6 @@
 use super::args::{S3Args, connection};
 use clap::Args as ClapArgs;
-use cocryptfs::{storage::s3::ConnectionError, volume::HeaderSession};
+use simultafs::{storage::s3::ConnectionError, volume::HeaderSession};
 use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 #[derive(ClapArgs)]

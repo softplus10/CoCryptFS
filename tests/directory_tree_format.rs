@@ -1,4 +1,4 @@
-use cocryptfs::format::{
+use simultafs::format::{
     directory::{Directory, Entry},
     directory_tree::{Child, FANOUT, MAX_ENTRIES, MAX_HEIGHT, Page, PageRef, Root},
     inode,

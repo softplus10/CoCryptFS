@@ -61,7 +61,7 @@ directories still decode their bounded inline payload.
 ## Remote current-object usage
 
 ```sh
-cocryptfs s3 usage --prefix test/
+simultafs s3 usage --prefix test/
 ```
 
 With the normal S3 environment configured, this read-only command sums current
@@ -86,7 +86,7 @@ FUSE `statfs` reports 1 PiB by default, with zero used bytes. Set
 `--capacity-gib 1024` to display 1 TiB instead:
 
 ```sh
-cocryptfs mount /mnt/private --bucket my-bucket --cache-dir /private/cache \
+simultafs mount /mnt/private --bucket my-bucket --cache-dir /private/cache \
   --capacity-gib 1024
 ```
 

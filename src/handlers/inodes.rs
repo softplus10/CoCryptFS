@@ -1,9 +1,9 @@
 //! FUSE inode-number table, lookup/open refcounting, and bounded eviction.
-use cocryptfs::{
+use fuser::INodeNo;
+use simultafs::{
     format::{directory::Entry, inode},
     volume::Error,
 };
-use fuser::INodeNo;
 use std::collections::HashMap;
 
 #[derive(Clone)]

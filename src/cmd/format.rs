@@ -1,4 +1,4 @@
-use cocryptfs::storage::s3::ConnectionError;
+use simultafs::storage::s3::ConnectionError;
 
 use super::{
     args::{VolumeArgs, connection},
@@ -16,13 +16,13 @@ pub(super) fn run(args: VolumeArgs) -> Result<(), ConnectionError> {
         if args.create_bucket {
             c.create_bucket().await?;
         }
-        cocryptfs::volume::Volume::format_with_metadata(
+        simultafs::volume::Volume::format_with_metadata(
             c,
             args.prefix,
             &password,
             writer,
             // POSIX effective IDs; no remote identity mapping.
-            cocryptfs::format::metadata::Metadata::new(
+            simultafs::format::metadata::Metadata::new(
                 unsafe { libc::geteuid() },
                 unsafe { libc::getegid() },
                 0o755,

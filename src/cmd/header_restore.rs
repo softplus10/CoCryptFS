@@ -3,7 +3,7 @@ use super::{
     password_input,
 };
 use clap::Args as ClapArgs;
-use cocryptfs::{
+use simultafs::{
     format::header::MAX_SIZE,
     storage::s3::ConnectionError,
     volume::{HeaderSession, RestoreOptions},

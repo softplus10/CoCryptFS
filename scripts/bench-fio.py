@@ -2,7 +2,7 @@
 """Bounded fio profiles on a new encrypted volume in a disposable S3 prefix.
 
 S3_* configure the backend. Each worker uses a different file on one mount.
-Fresh mounts clear CoCryptFS caches, not the backend's or host's caches.
+Fresh mounts clear SimultaFS caches, not the backend's or host's caches.
 Warm reads retain open handles between passes to preserve the session cache.
 """
 import argparse

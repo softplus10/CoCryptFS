@@ -1,5 +1,5 @@
 //! Explicit password files for automation, or hidden input on the controlling TTY.
-use cocryptfs::storage::s3::ConnectionError;
+use simultafs::storage::s3::ConnectionError;
 use std::path::Path;
 use zeroize::Zeroizing;
 

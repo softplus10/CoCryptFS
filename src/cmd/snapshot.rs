@@ -4,8 +4,8 @@ use super::{
     password_input,
 };
 use clap::{Args as ClapArgs, Subcommand};
-use cocryptfs::volume::WriterPolicy;
-use cocryptfs::{
+use simultafs::volume::WriterPolicy;
+use simultafs::{
     format::inode,
     storage::s3::ConnectionError,
     volume::{SnapshotOptions, SnapshotView, Volume},

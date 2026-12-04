@@ -1,4 +1,4 @@
-//! Building blocks for CoCryptFS.
+//! Building blocks for SimultaFS.
 
 pub mod format;
 pub mod storage;

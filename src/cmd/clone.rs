@@ -1,8 +1,8 @@
-use cocryptfs::volume::WriterPolicy;
+use simultafs::volume::WriterPolicy;
 use std::path::PathBuf;
 
 use clap::Args as ClapArgs;
-use cocryptfs::{format::inode, storage::s3::ConnectionError, volume::Volume};
+use simultafs::{format::inode, storage::s3::ConnectionError, volume::Volume};
 
 use super::{
     args::{S3Args, connection},
@@ -27,7 +27,7 @@ pub(super) struct Args {
     prefix: String,
     #[arg(long)]
     slot: Option<uuid::Uuid>,
-    #[arg(long, env = "COCRYPTFS_PASSWORD_FILE")]
+    #[arg(long, env = "SIMULTAFS_PASSWORD_FILE")]
     password_file: Option<PathBuf>,
 }
 

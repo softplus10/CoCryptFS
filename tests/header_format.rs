@@ -1,4 +1,4 @@
-use cocryptfs::format::header::{
+use simultafs::format::header::{
     Algorithm, Extension, FormatError, Header, Keyslot, MAX_PARAMETERS, MAX_SIZE, NamingConfig,
     ProtectedConfig, SealedRegion, VERSION,
 };
