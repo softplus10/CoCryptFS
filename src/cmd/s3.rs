@@ -13,7 +13,7 @@ pub(super) enum Command {
     Usage {
         #[command(flatten)]
         s3: S3Args,
-        #[arg(long, default_value = "cocryptfs/")]
+        #[arg(long, default_value = "simultafs/")]
         prefix: String,
         #[arg(long, default_value_t = 1_000_000)]
         max_objects: usize,

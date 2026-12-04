@@ -7,7 +7,7 @@ use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::PathBu
 pub(super) struct Args {
     #[command(flatten)]
     s3: S3Args,
-    #[arg(long, default_value = "cocryptfs/")]
+    #[arg(long, default_value = "simultafs/")]
     prefix: String,
     /// New private file; existing files are never overwritten.
     #[arg(long)]

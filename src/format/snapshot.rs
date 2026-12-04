@@ -62,10 +62,10 @@ impl Catalog {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        codec::frame(b"COCFSSCT", VERSION, MAX_SIZE - 256, self)
+        codec::frame(b"SMTFSSCT", VERSION, MAX_SIZE - 256, self)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let value: Self = codec::unframe(b"COCFSSCT", VERSION, MAX_SIZE - 256, bytes)?;
+        let value: Self = codec::unframe(b"SMTFSSCT", VERSION, MAX_SIZE - 256, bytes)?;
         value.validate()?;
         Ok(value)
     }
@@ -78,17 +78,17 @@ pub struct CatalogObject {
 impl CatalogObject {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.protected.validate()?;
-        codec::frame(b"COCFSSCO", VERSION, MAX_SIZE, self)
+        codec::frame(b"SMTFSSCO", VERSION, MAX_SIZE, self)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let value: Self = codec::unframe(b"COCFSSCO", VERSION, MAX_SIZE, bytes)?;
+        let value: Self = codec::unframe(b"SMTFSSCO", VERSION, MAX_SIZE, bytes)?;
         value.protected.validate()?;
         Ok(value)
     }
     pub fn aad(&self, fs: &[u8; 16], key: &str) -> Result<Vec<u8>> {
         self.protected.validate_descriptor()?;
         object_aad(
-            b"CoCryptFS/snapshot-catalog\0",
+            b"SimultaFS/snapshot-catalog\0",
             VERSION,
             fs,
             key,

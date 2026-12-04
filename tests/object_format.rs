@@ -150,7 +150,7 @@ fn slice_bounds_and_reference_limits_are_checked_on_decode_too() {
             ..body()
         };
         assert!(b.encode().is_err());
-        assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
+        assert!(InodeBody::decode(&unchecked(b"SMTFSINB", &b)).is_err());
     }
 }
 
@@ -162,7 +162,7 @@ fn inline_limit_kind_extensions_and_debug_redaction() {
     b = body();
     b.content = InodeContent::Inline(vec![0; MAX_INLINE_SIZE + 1]);
     assert!(b.encode().is_err());
-    assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
+    assert!(InodeBody::decode(&unchecked(b"SMTFSINB", &b)).is_err());
     b = body();
     b.extensions.push(Extension {
         kind: 0x8000,
@@ -259,7 +259,7 @@ fn record_context_is_validated_consistent_and_redacts_its_key() {
     c.extents[0].data.id = [0; 16];
     b.content = InodeContent::Chunks(c);
     assert!(b.encode().is_err());
-    assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
+    assert!(InodeBody::decode(&unchecked(b"SMTFSINB", &b)).is_err());
     let mut c = ChunkedContent {
         size: 10,
         extents: vec![
@@ -271,7 +271,7 @@ fn record_context_is_validated_consistent_and_redacts_its_key() {
     c.extents[1].data.key[0] ^= 1;
     b.content = InodeContent::Chunks(c);
     assert!(b.encode().is_err());
-    assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
+    assert!(InodeBody::decode(&unchecked(b"SMTFSINB", &b)).is_err());
     let debug = format!("{:?}", chunks());
     assert!(debug.contains("[REDACTED]"));
     assert!(!debug.contains("9, 9, 9"));
@@ -353,7 +353,7 @@ fn lease_is_directory_only_and_previous_inode_schema_is_rejected() {
     assert!(b.encode().is_err());
     b.lease.as_mut().unwrap().owner = [1; 16];
     b.lease.as_mut().unwrap().expires_at.nanos = 1_000_000_000;
-    assert!(InodeBody::decode(&unchecked(b"COCFSINB", &b)).is_err());
+    assert!(InodeBody::decode(&unchecked(b"SMTFSINB", &b)).is_err());
     let old = include_str!("fixtures/inode-inline-v4.hex")
         .split_whitespace()
         .map(|v| u8::from_str_radix(v, 16).unwrap())

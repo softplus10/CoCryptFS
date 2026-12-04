@@ -25,7 +25,7 @@ pub(super) struct S3Args {
 pub(super) struct VolumeArgs {
     #[command(flatten)]
     pub(super) s3: S3Args,
-    #[arg(long, default_value = "cocryptfs/")]
+    #[arg(long, default_value = "simultafs/")]
     pub(super) prefix: String,
     /// Password file; omit for hidden terminal input. A trailing LF/CRLF is removed.
     #[arg(long, env = "SIMULTAFS_PASSWORD_FILE")]
@@ -67,7 +67,7 @@ pub(super) fn connection(args: S3Args) -> Result<Connection, ConnectionError> {
 pub(super) struct KeyArgs {
     #[command(flatten)]
     pub(super) s3: S3Args,
-    #[arg(long, default_value = "cocryptfs/")]
+    #[arg(long, default_value = "simultafs/")]
     pub(super) prefix: String,
     #[arg(long, env = "SIMULTAFS_PASSWORD_FILE")]
     pub(super) password_file: Option<PathBuf>,

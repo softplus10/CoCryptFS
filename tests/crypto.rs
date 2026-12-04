@@ -297,7 +297,7 @@ fn independent_libsodium_and_libargon2_vectors() {
         .filter(|l| !l.starts_with('#'));
     let key = SecretKey::from_bytes(std::array::from_fn(|i| i as u8));
     let nonce: Vec<u8> = (0..24).collect();
-    let mut msg = b"CoCryptFS independent vector".to_vec();
+    let mut msg = b"SimultaFS independent vector".to_vec();
     enc::encrypt_in_place(
         &enc::algorithm(1).unwrap(),
         &key,

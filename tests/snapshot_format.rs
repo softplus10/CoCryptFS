@@ -19,7 +19,7 @@ fn info() -> SnapshotInfo {
 }
 fn unchecked(catalog: &Catalog) -> Vec<u8> {
     let payload = postcard::to_allocvec(catalog).unwrap();
-    let mut frame = b"COCFSSCT\x01\x00\x00\x00".to_vec();
+    let mut frame = b"SMTFSSCT\x01\x00\x00\x00".to_vec();
     frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     frame.extend(payload);
     frame

@@ -23,7 +23,7 @@ pub(super) struct Args {
     cache_dir: Option<PathBuf>,
     #[command(flatten)]
     s3: S3Args,
-    #[arg(long, default_value = "cocryptfs/")]
+    #[arg(long, default_value = "simultafs/")]
     prefix: String,
     #[arg(long)]
     slot: Option<uuid::Uuid>,

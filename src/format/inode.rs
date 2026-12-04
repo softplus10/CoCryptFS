@@ -21,8 +21,8 @@ pub const MAX_MUTATIONS: usize = 4096;
 pub const MAX_INLINE_SIZE: usize = 64 * 1024;
 pub const MAX_CHUNK_REFERENCES: usize = 4096;
 pub const MAX_INODE_SIZE: usize = MAX_METADATA_SIZE;
-const INODE_MAGIC: &[u8; 8] = b"COCFSINO";
-const BODY_MAGIC: &[u8; 8] = b"COCFSINB";
+const INODE_MAGIC: &[u8; 8] = b"SMTFSINO";
+const BODY_MAGIC: &[u8; 8] = b"SMTFSINB";
 
 /// Public S3 inode envelope: a wrapped per-inode key and a separately sealed body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,7 +268,7 @@ impl InodeObject {
         self.wrapped_inode_key.validate_descriptor()?;
         validate_extensions(&self.extensions)?;
         object_aad(
-            b"CoCryptFS/inode-key\0",
+            b"SimultaFS/inode-key\0",
             VERSION,
             filesystem_id,
             object_key,
@@ -285,7 +285,7 @@ impl InodeObject {
         self.protected.validate_descriptor()?;
         validate_extensions(&self.extensions)?;
         object_aad(
-            b"CoCryptFS/inode-body\0",
+            b"SimultaFS/inode-body\0",
             VERSION,
             filesystem_id,
             object_key,

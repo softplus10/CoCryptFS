@@ -28,7 +28,7 @@ fn directory_roots_and_pages_roundtrip_and_old_inline_reader_rejects_tree() {
         Page::Branch(vec![child("a"), child("b")]),
     ] {
         let bytes = page.encode().unwrap();
-        assert_eq!(&bytes[..10], b"COCFSDPG\x01\x00");
+        assert_eq!(&bytes[..10], b"SMTFSDPG\x01\x00");
         assert_eq!(Page::decode(&bytes).unwrap(), page);
         for end in 0..bytes.len() {
             assert!(Page::decode(&bytes[..end]).is_err());

@@ -212,13 +212,13 @@ impl Page {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        codec::frame(b"COCFSFPG", 4, MAX_INLINE_SIZE, self)
+        codec::frame(b"SMTFSFPG", 4, MAX_INLINE_SIZE, self)
     }
     pub(crate) fn encoded_len(&self) -> Result<usize> {
         Ok(zeroize::Zeroizing::new(self.encode()?).len())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let p: Self = codec::unframe(b"COCFSFPG", 4, MAX_INLINE_SIZE, bytes)?;
+        let p: Self = codec::unframe(b"SMTFSFPG", 4, MAX_INLINE_SIZE, bytes)?;
         p.validate()?;
         Ok(p)
     }

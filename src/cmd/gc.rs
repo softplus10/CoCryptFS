@@ -13,7 +13,7 @@ use super::{
 pub(super) struct Args {
     #[command(flatten)]
     s3: S3Args,
-    #[arg(long, default_value = "cocryptfs/")]
+    #[arg(long, default_value = "simultafs/")]
     prefix: String,
     /// Keyslot UUID; required for volumes with multiple slots.
     #[arg(long)]

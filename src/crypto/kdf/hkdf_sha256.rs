@@ -14,13 +14,13 @@ pub enum Purpose {
 impl Purpose {
     fn label(&self) -> &'static [u8] {
         match self {
-            Self::Header => b"CoCryptFS/v1/header-config",
-            Self::InodeWrapping => b"CoCryptFS/v1/inode-wrapping",
-            Self::InodeBody => b"CoCryptFS/v1/inode-body",
-            Self::DataChunk => b"CoCryptFS/v1/data-chunk",
-            Self::DataRecord => b"CoCryptFS/v1/data-record",
-            Self::SnapshotCatalog => b"CoCryptFS/v1/snapshot-catalog",
-            Self::FileIndexNaming => b"CoCryptFS/v1/file-index-name",
+            Self::Header => b"SimultaFS/v1/header-config",
+            Self::InodeWrapping => b"SimultaFS/v1/inode-wrapping",
+            Self::InodeBody => b"SimultaFS/v1/inode-body",
+            Self::DataChunk => b"SimultaFS/v1/data-chunk",
+            Self::DataRecord => b"SimultaFS/v1/data-record",
+            Self::SnapshotCatalog => b"SimultaFS/v1/snapshot-catalog",
+            Self::FileIndexNaming => b"SimultaFS/v1/file-index-name",
         }
     }
 }

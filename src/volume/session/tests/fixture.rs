@@ -368,7 +368,7 @@ fn serve(mut stream: TcpStream, s: &State) -> std::io::Result<()> {
                     if key.contains("/packs/") {
                         s.pack_puts.fetch_add(1, Ordering::SeqCst);
                     }
-                    if body.starts_with(b"COCFSINO") {
+                    if body.starts_with(b"SMTFSINO") {
                         s.inode_puts.fetch_add(1, Ordering::SeqCst);
                     }
                     objects.insert(key.clone(), (body, etag.clone()));

@@ -18,7 +18,7 @@ pub struct RecordContext<'a> {
 impl RecordContext<'_> {
     pub fn aad(&self, algorithm: &Algorithm, nonce: &[u8], plaintext_len: u32) -> Result<Vec<u8>> {
         Ok(object_aad(
-            b"CoCryptFS/pack-record\0",
+            b"SimultaFS/pack-record\0",
             2,
             self.filesystem_id,
             self.object_key,
@@ -58,7 +58,7 @@ pub fn aad(
     expected_len: u32,
 ) -> Result<Vec<u8>> {
     Ok(object_aad(
-        b"CoCryptFS/data-chunk\0",
+        b"SimultaFS/data-chunk\0",
         VERSION,
         filesystem_id,
         object_key,
