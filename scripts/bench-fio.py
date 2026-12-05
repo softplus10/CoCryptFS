@@ -48,7 +48,7 @@ def main():
     work.mkdir(parents=True, exist_ok=False)
     mount, cache = work / 'mount', work / 'cache'
     mount.mkdir()
-    cache.mkdir()
+    cache.mkdir(mode=0o700)
     binary = str(Path(args.binary).resolve())
     prefix = 'fio-' + uuid.uuid4().hex + '/'
     common = ['--password-file', str(Path(args.password_file).resolve()),

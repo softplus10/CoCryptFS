@@ -1,6 +1,6 @@
 use std::{
-    fs::{DirBuilder, Permissions},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    fs::DirBuilder,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -82,40 +82,43 @@ pub(super) struct KeyArgs {
 }
 
 /// Ensure a local plaintext staging directory exists as a non-symlink directory
-/// owned by the current user (or root) with strict 0o700 permissions.
+/// owned by the current effective user with exact 0o700 permissions.
+/// Never modifies permissions of an existing directory.
 pub(super) fn prepare_private_cache_dir(path: &Path) -> Result<PathBuf, ConnectionError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(
-                    "cache directory must be a real directory, not a symlink or file".into(),
-                );
-            }
-            let euid = unsafe { libc::geteuid() };
-            if euid != 0 && meta.uid() != euid {
-                return Err("cache directory must be owned by the current user".into());
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    if let Err(error) = std::fs::symlink_metadata(path) {
+        if error.kind() == std::io::ErrorKind::NotFound {
             DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        } else {
+            return Err(error.into());
         }
-        Err(error) => return Err(error.into()),
     }
-    std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
+    let euid = unsafe { libc::geteuid() };
+    let validate = |meta: &std::fs::Metadata| -> Result<(), ConnectionError> {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("cache directory must be a real directory, not a symlink or file".into());
+        }
+        if meta.uid() != euid {
+            return Err("cache directory must be owned by the current user".into());
+        }
+        let mode = meta.mode() & 0o7777;
+        if mode != 0o700 {
+            return Err(format!(
+                "cache directory must have mode 0700 (found {mode:04o}); pass a dedicated private directory"
+            )
+            .into());
+        }
+        Ok(())
+    };
+    validate(&std::fs::symlink_metadata(path)?)?;
     let canonical = path.canonicalize()?;
-    let meta = std::fs::symlink_metadata(&canonical)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err("cache directory must be a real directory".into());
-    }
-    if meta.mode() & 0o777 != 0o700 {
-        return Err("failed to enforce 0700 permissions on cache directory".into());
-    }
+    validate(&std::fs::symlink_metadata(&canonical)?)?;
     Ok(canonical)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
     fn unique_temp(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -129,21 +132,32 @@ mod tests {
     }
 
     #[test]
-    fn prepare_private_cache_dir_enforces_0700_and_rejects_symlinks_or_files() {
+    fn prepare_private_cache_dir_creates_0700_and_rejects_permissive_without_chmod() {
         let base = unique_temp("create");
         let nested = base.join("nested");
         let prepared = prepare_private_cache_dir(&nested).unwrap();
         assert_eq!(
-            std::fs::symlink_metadata(&prepared).unwrap().mode() & 0o777,
+            std::fs::symlink_metadata(&prepared).unwrap().mode() & 0o7777,
             0o700
         );
 
-        // Existing permissive directory is tightened to 0700.
+        // Existing 0700 directory owned by current user is accepted.
+        assert_eq!(prepare_private_cache_dir(&prepared).unwrap(), prepared);
+
+        // Existing permissive directory is rejected and its permissions are NOT altered.
         std::fs::set_permissions(&prepared, Permissions::from_mode(0o755)).unwrap();
-        let tightened = prepare_private_cache_dir(&prepared).unwrap();
+        assert!(prepare_private_cache_dir(&prepared).is_err());
         assert_eq!(
-            std::fs::symlink_metadata(&tightened).unwrap().mode() & 0o777,
-            0o700
+            std::fs::symlink_metadata(&prepared).unwrap().mode() & 0o7777,
+            0o755
+        );
+
+        // Existing directory with special bits (e.g. sticky bit) is rejected unchanged.
+        std::fs::set_permissions(&prepared, Permissions::from_mode(0o1700)).unwrap();
+        assert!(prepare_private_cache_dir(&prepared).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(&prepared).unwrap().mode() & 0o7777,
+            0o1700
         );
 
         // Regular file is rejected.
@@ -151,7 +165,8 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(prepare_private_cache_dir(&file).is_err());
 
-        // Symlink to a directory is rejected.
+        // Symlink to a 0700 directory is rejected.
+        std::fs::set_permissions(&prepared, Permissions::from_mode(0o700)).unwrap();
         let link = base.join("link");
         std::os::unix::fs::symlink(&prepared, &link).unwrap();
         assert!(prepare_private_cache_dir(&link).is_err());

@@ -43,7 +43,7 @@ impl S3Filesystem {
         let result = (|| {
             let p = self.node(parent)?;
             let name = name.to_str().ok_or(Error::Invalid)?;
-            let created = self
+            let loaded = self
                 .runtime
                 .block_on(self.volume.create_inheriting_metadata(
                     p.id,
@@ -54,85 +54,39 @@ impl S3Filesystem {
                         owner.gid,
                         (mode & !umask & 0o7777) as u16,
                     ),
-                ));
-            match created {
-                Ok(loaded) => {
-                    let ino = self.register(
-                        parent,
-                        &Entry {
-                            name: name.into(),
-                            id: loaded.body.id,
-                            kind: inode::FILE,
-                        },
-                    )?;
-                    // CREATE already owns the just-published inode. Avoid another S3
-                    // GET solely to build its reply (one network round trip per file).
-                    let attr = self.attr(
-                        ino,
-                        inode::FILE,
-                        loaded.body.size()?,
-                        &loaded.body.metadata,
-                        loaded.body.nlink,
-                        allocation_size(&loaded.body),
-                    );
-                    let fh = match self.add_handle(ino, Some(loaded), OpenFlags(flags)) {
-                        Ok(fh) => fh,
-                        Err(e) => {
-                            self.forget_node(ino, 1);
-                            return Err(e);
-                        }
-                    };
-                    match attr {
-                        Ok(attr) => Ok((attr, fh)),
-                        Err(e) => {
-                            self.release_handle(fh);
-                            self.forget_node(ino, 1);
-                            Err(e)
-                        }
-                    }
+                ))?;
+            let ino = self.register(
+                parent,
+                &Entry {
+                    name: name.into(),
+                    id: loaded.body.id,
+                    kind: inode::FILE,
+                },
+            )?;
+            // CREATE already owns the just-published inode. Avoid another S3
+            // GET solely to build its reply (one network round trip per file).
+            let attr = self.attr(
+                ino,
+                inode::FILE,
+                loaded.body.size()?,
+                &loaded.body.metadata,
+                loaded.body.nlink,
+                allocation_size(&loaded.body),
+            );
+            let fh = match self.add_handle(ino, Some(loaded), OpenFlags(flags)) {
+                Ok(fh) => fh,
+                Err(e) => {
+                    self.forget_node(ino, 1);
+                    return Err(e);
                 }
-                Err(Error::Exists) if flags & libc::O_EXCL == 0 => {
-                    // Another client created the entry between LOOKUP and CREATE.
-                    // Without O_EXCL, POSIX open(O_CREAT) opens the existing file.
-                    let entry = self
-                        .runtime
-                        .block_on(self.volume.lookup(p.id, name))?
-                        .ok_or(Error::Missing)?;
-                    match entry.kind {
-                        inode::FILE => {}
-                        inode::DIRECTORY => return Err(Error::IsDirectory),
-                        _ => return Err(Error::Invalid),
-                    }
-                    let ino = self.register(parent, &entry)?;
-                    let fh = match self.add_handle(ino, None, OpenFlags(flags)) {
-                        Ok(fh) => fh,
-                        Err(e) => {
-                            self.forget_node(ino, 1);
-                            return Err(e);
-                        }
-                    };
-                    let outcome = (|| {
-                        if flags & libc::O_TRUNC != 0 {
-                            let s = self.handle(fh)?;
-                            let mut session = s.lock().unwrap();
-                            self.runtime.block_on(session.prepare())?;
-                            session.resize(0)?;
-                            if _kill_suid_gid || owner.uid != 0 {
-                                session.clear_setid();
-                            }
-                        }
-                        self.getattr_handle(ino, fh)
-                    })();
-                    match outcome {
-                        Ok(attr) => Ok((attr, fh)),
-                        Err(e) => {
-                            self.release_handle(fh);
-                            self.forget_node(ino, 1);
-                            Err(e)
-                        }
-                    }
+            };
+            match attr {
+                Ok(attr) => Ok((attr, fh)),
+                Err(e) => {
+                    self.release_handle(fh);
+                    self.forget_node(ino, 1);
+                    Err(e)
                 }
-                Err(e) => Err(e),
             }
         })();
         match result {
