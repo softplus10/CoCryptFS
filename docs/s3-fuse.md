@@ -171,6 +171,9 @@ Close queues background publication and returns without waiting for S3. The queu
 retains closed dirty sessions and failures. Explicit fsync waits for publication;
 normal unmount drains queued work and reports failures in the mount-process exit
 status. See the writeback contract for the Linux FUSE unmount/syncfs limitations.
+SIGINT and SIGTERM use the same orderly unmount and drain path. Optional
+`--auto-unmount` adds crash cleanup via fusermount and requires `--allow-other`;
+the default owner-only access policy is preserved unless explicitly changed.
 
 See the [writeback contract](writeback.md) for precise acceptance, publication,
 backpressure, error and close semantics. Chunk sizing is a writer policy, not free

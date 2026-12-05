@@ -178,7 +178,19 @@ forward `syncfs(2)` to the filesystem; do not use a successful shell `sync` as a
 substitute for explicit file fsync or waiting for mount-process shutdown. The
 syncfs callback handles connections that do forward that operation.
 
-A crash, forced process termination, or mount shutdown with failed commits can
+SIGINT (Ctrl-C) and SIGTERM request an unmount and wait for the same drain and
+exit-status check. Repeated signals do not interrupt draining. Open handles or
+mappings can keep the FUSE connection alive after a lazy unmount; close them to
+let shutdown finish. A service manager must allow enough stop time for S3 commits
+before escalating to SIGKILL.
+
+`mount --auto-unmount --allow-other` additionally asks fusermount to clean up the
+mountpoint if the process dies. It requires fusermount support and permission for
+`allow_other` in the host FUSE configuration. It does not drain writeback after a
+crash. This is opt-in because fuser rejects AutoUnmount with the default
+owner-only ACL; enabling cleanup must not silently expand access to other users.
+
+A crash, SIGKILL, or mount shutdown with failed commits can
 lose uncommitted data. There is no local recovery journal. In particular an
 external `mv` may remove its source after close while destination writeback is
 still pending. Use explicit fsync when durable completion is required.
@@ -192,7 +204,9 @@ cross-inode progress, closed-session ownership, retained failures and explicit
 retry, bounded resources, and reclaiming clean bookkeeping.
 `scripts/check-async-close.py` additionally gates real S3 requests beneath actual
 FUSE mounts: close and dirty-file timestamp updates return while PUT is blocked;
-fsync and O_SYNC/O_DSYNC wait; normal shutdown drains; failed shutdown is nonzero.
+fsync and O_SYNC/O_DSYNC wait; normal unmount, SIGINT and SIGTERM drain;
+repeated signals cannot interrupt draining; remount verifies signal-drained data;
+failed shutdown is nonzero for both external unmount and signals.
 The release build also passed a 1 GiB plus 171-small-file close-only workload,
 normal shutdown and complete remount/hash verification on local MinIO. Those
 results include shutdown drain; close timing alone is not a durability measurement.

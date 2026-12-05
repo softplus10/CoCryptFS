@@ -11,6 +11,7 @@ import http.client
 import http.server
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import threading
@@ -127,11 +128,15 @@ def blocked(future):
         return
     raise AssertionError('operation acknowledged while its S3 commit was blocked')
 
-def stop(expect_error=False):
+def stop(expect_error=False, sig=None):
     global process
-    subprocess.run(['fusermount3', '-u', str(mount)], check=True)
+    if sig is None:
+        subprocess.run(['fusermount3', '-u', str(mount)], check=True)
+    else:
+        process.send_signal(sig)
     result = process.wait(timeout=60)
     assert (result != 0) == expect_error, result
+    assert not os.path.ismount(mount), 'mount remained after shutdown'
     process = None
 
 try:
@@ -193,6 +198,29 @@ try:
     assert (mount/'sync').read_bytes() == b'synchronous'
     assert (mount/'dsync').read_bytes() == b'synchronous'
 
+    # A signal must wait for blocked writeback, including repeated signals
+    # during the drain. Verify remote publication by starting a fresh mount.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        name = 'signal-'+str(sig)
+        fd, key = create(name)
+        os.write(fd, b'signal-drained data')
+        entered, release = gate(key)
+        os.close(fd)
+        assert entered.wait(timeout=10)
+        process.send_signal(sig)
+        wait(lambda: not os.path.ismount(mount), 'signal did not unmount')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            exited = pool.submit(process.wait, timeout=30)
+            blocked(exited)
+            process.send_signal(signal.SIGTERM)
+            process.send_signal(signal.SIGINT)
+            blocked(exited)
+            release.set()
+            assert exited.result(timeout=10) == 0
+        process = None
+        start()
+        assert (mount/name).read_bytes() == b'signal-drained data'
+
     fd, key = create('failed')
     os.write(fd, b'retained after error')
     with lock:
@@ -212,18 +240,22 @@ try:
     os.fsync(fd)  # explicit retry after observing the previous error
     os.close(fd)
 
-    fd, key = create('failed-unmount')
-    os.write(fd, b'cannot be acknowledged')
-    with lock:
-        denied.add(key)
-    before = log_path.read_text().count('background inode commit failed')
-    os.close(fd)
-    wait(lambda: log_path.read_text().count('background inode commit failed') > before,
-         'final failure not latched')
-    stop(expect_error=True)
+    for sig in (None, signal.SIGINT, signal.SIGTERM):
+        fd, key = create('failed-unmount-'+str(sig))
+        os.write(fd, b'cannot be acknowledged')
+        with lock:
+            denied.add(key)
+        before = log_path.read_text().count('background inode commit failed')
+        os.close(fd)
+        wait(lambda: log_path.read_text().count('background inode commit failed') > before,
+             'final failure not latched')
+        stop(expect_error=True, sig=sig)
+        if sig != signal.SIGTERM:
+            start()
     assert 'mount shutdown has uncommitted data' in log_path.read_text()
     print('Async close checks passed: last-close ownership, cross-file progress, fsync barrier, '
-          'unmount drain, remount persistence, deferred errors, explicit retry, failed shutdown', flush=True)
+          'unmount/signal drain, repeated signals, remount persistence, deferred errors, '
+          'explicit retry, failed signal shutdown', flush=True)
 finally:
     with lock:
         for _, release in gates.values():

@@ -32,6 +32,9 @@ pub(super) struct Args {
     /// Permit other local users; kernel uid/gid/mode checks remain enabled.
     #[arg(long)]
     allow_other: bool,
+    /// Clean up the mount after a crash; requires --allow-other and fusermount support.
+    #[arg(long, requires = "allow_other")]
+    auto_unmount: bool,
     #[arg(long, default_value_t = 512)]
     memory_mib: u64,
     #[arg(long, default_value_t = 4096)]
@@ -52,6 +55,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         threads,
         inode_poll_seconds,
         allow_other,
+        auto_unmount,
         memory_mib,
         spool_mib,
         s3_requests,
@@ -119,8 +123,11 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
+    if auto_unmount {
+        config.mount_options.push(MountOption::AutoUnmount);
+    }
     let writeback = filesystem.writeback_status();
-    fuser::mount(filesystem, mountpoint, &config)?;
+    super::mount_session::mount(filesystem, &mountpoint, &config)?;
     writeback.shutdown_result()?;
     Ok(())
 }

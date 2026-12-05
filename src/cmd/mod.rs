@@ -9,6 +9,7 @@ mod header_backup;
 mod header_restore;
 mod inspect;
 mod mount;
+mod mount_session;
 mod mount_test;
 mod password_input;
 mod remove_key;
@@ -227,6 +228,24 @@ mod tests {
     fn mount_test_selects_the_development_filesystem_without_s3_arguments() {
         let cli = Cli::try_parse_from(["simultafs", "mount_test", "/mnt"]).unwrap();
         assert!(matches!(cli.command, Command::MountTest(_)));
+    }
+
+    #[test]
+    fn auto_unmount_requires_explicit_access_for_other_users() {
+        let args = [
+            "simultafs",
+            "mount",
+            "/mnt",
+            "--bucket",
+            "b",
+            "--cache-dir",
+            "/cache",
+            "--auto-unmount",
+        ];
+        let error = Cli::try_parse_from(args).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--allow-other"));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--allow-other"])).is_ok());
     }
 
     #[test]

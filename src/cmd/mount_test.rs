@@ -35,9 +35,9 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         "mounting development filesystem at {}",
         mountpoint.display()
     );
-    fuser::mount(
+    super::mount_session::mount(
         handlers::development::DevFilesystem::new(metadata.uid(), metadata.gid()),
-        mountpoint,
+        &mountpoint,
         &config,
     )?;
     Ok(())
