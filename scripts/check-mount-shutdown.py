@@ -20,6 +20,18 @@ helper_binary = shutil.which('fusermount3')
 assert helper_binary, 'fusermount3 is required'
 
 
+def is_mounted(path):
+    # stat-based ismount() can report False on ENOTCONN before the watcher
+    # has actually detached a crashed FUSE mount (notably on Python 3.14).
+    encoded = b''.join(f'\\{byte:03o}'.encode() if byte in b' \t\n\\' else bytes([byte])
+                       for byte in os.fsencode(path))
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        fields = line.split()
+        if len(fields) > 4 and fields[4] == encoded:
+            return True
+    return False
+
+
 def wait(predicate, message):
     deadline = time.monotonic() + 10
     while not predicate():
@@ -42,13 +54,13 @@ def mounted(*options):
                                        env=dict(os.environ, FUSERMOUNT_PATH=str(helper)),
                                        stdout=log, stderr=log)
             try:
-                wait(lambda: os.path.ismount(mount) or process.poll() is not None,
+                wait(lambda: is_mounted(mount) or process.poll() is not None,
                      'mount did not start')
                 assert process.poll() is None, (root/'log').read_text()
                 assert (mount/'README.txt').read_text().startswith('SimultaFS')
                 yield process, mount, helper, root/'log', delegate
             finally:
-                if os.path.ismount(mount):
+                if is_mounted(mount):
                     subprocess.run([helper_binary, '-u', '-z', str(mount)], check=True)
                 if process.poll() is None:
                     # Test cleanup must not depend on the shutdown being tested.
@@ -58,7 +70,7 @@ def mounted(*options):
 
 def exited(process, mount, log, code=0):
     assert process.wait(timeout=10) == code, log.read_text()
-    assert not os.path.ismount(mount), 'mount remained after exit'
+    assert not is_mounted(mount), 'mount remained after exit'
 
 
 if args.auto_unmount_only:
@@ -67,7 +79,7 @@ if args.auto_unmount_only:
         with mounted(access, '--auto-unmount') as (process, mount, _, log, _):
             process.kill()
             assert process.wait(timeout=10) == -signal.SIGKILL
-            wait(lambda: not os.path.ismount(mount), 'AutoUnmount did not clean up after SIGKILL')
+            wait(lambda: not is_mounted(mount), 'AutoUnmount did not clean up after SIGKILL')
             assert list(mount.iterdir()) == [], log.read_text()
     print('AutoUnmount checks passed: allow-root and allow-other, SIGKILL cleanup')
 else:
@@ -83,7 +95,7 @@ else:
         fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
         try:
             process.send_signal(signal.SIGTERM)
-            wait(lambda: not os.path.ismount(mount), 'signal did not detach mount')
+            wait(lambda: not is_mounted(mount), 'signal did not detach mount')
             process.send_signal(signal.SIGHUP)
             wait(lambda: 'close open files' in log.read_text(), 'missing FUSE wait diagnostic')
             assert process.poll() is None
@@ -100,7 +112,7 @@ else:
                     subprocess.run([helper_binary, '-u', '-z', str(mount)], check=True)
                 else:
                     process.send_signal(sig)
-                wait(lambda: not os.path.ismount(mount), 'mount not detached')
+                wait(lambda: not is_mounted(mount), 'mount not detached')
                 if sig is None:
                     wait(lambda: 'mount shutdown:' in log.read_text(),
                          'external lazy unmount was not observed')
@@ -119,7 +131,7 @@ else:
         helper.write_text('#!/bin/sh\nif [ "$1" = "-u" ]; then exit 1; fi\n'+delegate.split('\n', 1)[1])
         process.send_signal(signal.SIGTERM)
         wait(lambda: 'signal-triggered unmount failed' in log.read_text(), 'failure not logged')
-        assert process.poll() is None and os.path.ismount(mount)
+        assert process.poll() is None and is_mounted(mount)
         helper.write_text(delegate)
         process.send_signal(signal.SIGTERM)
         exited(process, mount, log)
@@ -167,7 +179,7 @@ else:
                 helper.write_text(delegate)
                 replacement = subprocess.Popen([binary, 'mount_test', str(mount)], stdout=subprocess.DEVNULL,
                                                stderr=subprocess.DEVNULL)
-                wait(lambda: os.path.ismount(mount), 'replacement mount did not start')
+                wait(lambda: is_mounted(mount), 'replacement mount did not start')
                 process.send_signal(signal.SIGTERM)
                 wait(lambda: 'mount shutdown: waiting for FUSE connection' in log.read_text(),
                      'replacement left shutdown in Unmount phase')
@@ -177,7 +189,7 @@ else:
                 wait(lambda: 'mount shutdown still in progress: waiting for FUSE connection' in log.read_text(),
                      'replacement did not report the FUSE wait')
                 assert log.read_text().count('signal-triggered unmount failed') == failures
-                assert replacement.poll() is None and os.path.ismount(mount)
+                assert replacement.poll() is None and is_mounted(mount)
             finally:
                 os.close(fd)
                 if replacement is not None:
