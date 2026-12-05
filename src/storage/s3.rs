@@ -395,7 +395,22 @@ impl Connection {
             None => request.if_none_match("*"),
         };
         let started = std::time::Instant::now();
-        let result = request.send().await;
+        // Uploading a pack can legitimately use most of the operation budget on
+        // a slow uplink. Preserve the total/connect timeouts, but do not restart
+        // the upload halfway through that budget.
+        let put_timeouts = self
+            .client
+            .config()
+            .timeout_config()
+            .map(TimeoutConfig::to_builder)
+            .unwrap_or_else(TimeoutConfig::builder)
+            .disable_operation_attempt_timeout()
+            .build();
+        let result = request
+            .customize()
+            .config_override(aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts))
+            .send()
+            .await;
         drop(permit);
         match result {
             Ok(r) => Ok(PutResult::Applied(
@@ -564,6 +579,75 @@ mod tests {
             !lower.contains("trailer"),
             "unexpected streaming trailer encoding: {headers}"
         );
+    }
+
+    #[tokio::test]
+    async fn slow_put_uses_more_than_half_the_operation_budget_without_retrying() {
+        for data in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let payload = vec![73; 8 * 1024 * 1024];
+            let expected_len = payload.len();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // Delay draining the request body beyond the normal two-second
+                // attempt budget, simulating a slow receiver/uplink.
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                let (headers, body) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with("PUT "));
+                assert_eq!(body.len(), expected_len);
+                assert!(body.iter().all(|&byte| byte == 73));
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nETag: \"slow-put\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err(),
+                    "slow PUT should not trigger a retry or readback"
+                );
+            });
+            let conn = prod_connection(endpoint, Duration::from_secs(4));
+            let started = std::time::Instant::now();
+            let result = conn.put_class("slow", payload, None, data).await.unwrap();
+            assert!(matches!(result, PutResult::Applied(ref e) if e == "\"slow-put\""));
+            assert!(started.elapsed() > Duration::from_secs(2));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_put_still_obeys_the_total_operation_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stalled, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut stalled).await;
+            assert!(headers.starts_with("PUT "));
+            // Keep the PUT response pending until its total timeout triggers
+            // the separate exact-byte readback request.
+            let (mut readback, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut readback).await;
+            assert!(headers.starts_with("GET "));
+            readback
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let conn = prod_connection(endpoint, Duration::from_secs(1));
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            conn.put_data("stalled", b"payload".to_vec(), None),
+        )
+        .await
+        .expect("PUT must remain bounded by its total timeout");
+        assert!(result.is_err());
+        server.await.unwrap();
     }
 
     #[tokio::test]
