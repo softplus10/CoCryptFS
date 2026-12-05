@@ -216,6 +216,13 @@ inside the daemon. Kernel uid/gid/mode checks remain enabled. The default remain
 owner-only; AutoUnmount cannot be combined with that fuser ACL. It cleans up the
 mountpoint after a crash but cannot drain writeback or recover uncommitted data.
 
+Host security policy must also permit fusermount's mountpoint checks. Ubuntu
+26.04's AppArmor profile can deny the private-namespace verification used by
+AutoUnmount, leaving a disconnected mount even though mounting succeeded (see
+[Ubuntu bug 2165030](https://bugs.launchpad.net/bugs/2165030)). CI adds the missing
+namespace and mountpoint-read permissions for its disposable test paths only;
+the application never modifies host policy.
+
 A crash, SIGKILL, or mount shutdown with failed commits can
 lose uncommitted data. There is no local recovery journal. In particular an
 external `mv` may remove its source after close while destination writeback is

@@ -27,6 +27,19 @@ jobs:
           ./scripts/smoke-fuse.sh
       - name: FUSE shutdown regressions
         run: python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs
+      - name: Permit AutoUnmount verification for disposable CI mounts
+        run: |
+          if [ -f /etc/apparmor.d/fusermount3 ]; then
+            # fusermount checks the crashed mount in a private namespace before
+            # detaching it. Ubuntu 26.04's profile omits these permissions.
+            sudo mkdir -p /etc/apparmor.d/local
+            sudo tee -a /etc/apparmor.d/local/fusermount3 > /dev/null <<'EOF'
+          mount options=(rw, rprivate) -> /,
+          mount options=(rw, rbind) /tmp/simultafs-shutdown-*/ -> /,
+          /tmp/simultafs-shutdown-*/** r,
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/fusermount3
+          fi
       - name: AutoUnmount crash cleanup
         run: |
           if ! sudo python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs --auto-unmount-only; then
