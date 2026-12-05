@@ -471,3 +471,105 @@ async fn source_etag_change_during_copy_prevents_snapshot_publication() {
     assert!(v.list_snapshots().await.unwrap().is_empty());
     assert!(sweep(&v).await.deleted_objects > 0);
 }
+
+#[tokio::test]
+async fn unknown_optional_extensions_are_preserved_across_inode_and_catalog_updates() {
+    use crate::format::header::Extension;
+
+    let server = Server::new();
+    let v = volume(&server, 1).await;
+
+    // Seed unknown optional extensions on both InodeObject and InodeBody.
+    let mut file = v.create(v.root, "ext.txt", FILE).await.unwrap();
+    let obj_ext = Extension {
+        kind: 0x8001,
+        required: false,
+        value: b"inode-object-ext".to_vec(),
+    };
+    let body_ext = Extension {
+        kind: 0x8002,
+        required: false,
+        value: b"inode-body-ext".to_vec(),
+    };
+    file.object_extensions = vec![obj_ext.clone()];
+    file.body.extensions = vec![body_ext.clone()];
+    file.body.generation += 1;
+    v.publish(&file, &file.body, Some(&file.etag))
+        .await
+        .unwrap();
+
+    // Update file contents and metadata; both extension lists must survive.
+    let mut session = v
+        .file(v.load(file.body.id).await.unwrap(), &server.cache)
+        .unwrap();
+    session.write(0, b"updated").await.unwrap();
+    session.commit().await.unwrap();
+    drop(session);
+    v.update_metadata(
+        file.body.id,
+        &crate::volume::MetadataUpdate {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+        (0, 0),
+    )
+    .await
+    .unwrap();
+    let reloaded = v.load(file.body.id).await.unwrap();
+    assert_eq!(reloaded.object_extensions, vec![obj_ext.clone()]);
+    assert_eq!(reloaded.body.extensions, vec![body_ext.clone()]);
+
+    // Seed unknown optional extensions on CatalogObject and Catalog, then create/delete snapshots.
+    let cat_obj_ext = Extension {
+        kind: 0x8010,
+        required: false,
+        value: b"catalog-object-ext".to_vec(),
+    };
+    let cat_ext = Extension {
+        kind: 0x8011,
+        required: false,
+        value: b"catalog-ext".to_vec(),
+    };
+    let loaded_cat = v.read_snapshot_catalog().await.unwrap();
+    let mut cat = loaded_cat.catalog;
+    cat.extensions = vec![cat_ext.clone()];
+    v.publish_snapshot_catalog(
+        &cat,
+        std::slice::from_ref(&cat_obj_ext),
+        Some(&loaded_cat.etag),
+    )
+    .await
+    .unwrap();
+
+    let first = v.create_snapshot("first", offline()).await.unwrap();
+    // Attach an optional extension to the first SnapshotInfo entry and verify it survives creating/deleting another snapshot.
+    let info_ext = Extension {
+        kind: 0x8012,
+        required: false,
+        value: b"snapshot-info-ext".to_vec(),
+    };
+    let loaded_cat = v.read_snapshot_catalog().await.unwrap();
+    assert_eq!(loaded_cat.extensions, vec![cat_obj_ext.clone()]);
+    assert_eq!(loaded_cat.catalog.extensions, vec![cat_ext.clone()]);
+    let mut cat = loaded_cat.catalog;
+    cat.snapshots[0].extensions = vec![info_ext.clone()];
+    v.publish_snapshot_catalog(&cat, &loaded_cat.extensions, Some(&loaded_cat.etag))
+        .await
+        .unwrap();
+
+    let second = v.create_snapshot("second", offline()).await.unwrap();
+    v.delete_snapshot(second.id, offline()).await.unwrap();
+
+    let final_cat = v.read_snapshot_catalog().await.unwrap();
+    assert_eq!(final_cat.extensions, vec![cat_obj_ext]);
+    assert_eq!(final_cat.catalog.extensions, vec![cat_ext]);
+    assert_eq!(final_cat.catalog.snapshots.len(), 1);
+    assert_eq!(final_cat.catalog.snapshots[0].id, first.id);
+    assert_eq!(final_cat.catalog.snapshots[0].extensions, vec![info_ext]);
+
+    // Snapshot copy also preserves inode object/body extensions.
+    let view = v.open_snapshot(first.id).await.unwrap();
+    let saved = view.load(file.body.id).await.unwrap();
+    assert_eq!(saved.object_extensions, vec![obj_ext]);
+    assert_eq!(saved.body.extensions, vec![body_ext]);
+}

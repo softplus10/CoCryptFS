@@ -2,7 +2,7 @@
 use super::{Error, Result, SecretKey, encryption as enc, kdf, naming, random_array};
 use crate::format::{
     data_chunk::{self, DataChunkObject, MAX_CHUNK_PLAINTEXT},
-    header::{Algorithm, Header, Keyslot, NamingConfig, ProtectedConfig},
+    header::{Algorithm, Extension, Header, Keyslot, NamingConfig, ProtectedConfig},
     inode::{InodeBody, InodeObject},
 };
 use zeroize::Zeroizing;
@@ -201,13 +201,32 @@ pub fn seal_inode(
     suite: &Algorithm,
     body: &InodeBody,
 ) -> Result<InodeObject> {
+    seal_inode_with_extensions(
+        master_key,
+        inode_key,
+        fs,
+        object_key,
+        suite,
+        body,
+        Vec::new(),
+    )
+}
+pub fn seal_inode_with_extensions(
+    master_key: &SecretKey,
+    inode_key: &SecretKey,
+    fs: &[u8; 16],
+    object_key: &str,
+    suite: &Algorithm,
+    body: &InodeBody,
+    extensions: Vec<Extension>,
+) -> Result<InodeObject> {
     let plaintext = Zeroizing::new(body.encode()?);
     let wrap_key = kdf::derive(master_key, fs, kdf::Purpose::InodeWrapping)?;
     let body_key = kdf::derive(inode_key, fs, kdf::Purpose::InodeBody)?;
     let mut object = InodeObject {
         wrapped_inode_key: enc::region(suite.clone())?,
         protected: enc::region(suite.clone())?,
-        extensions: Vec::new(),
+        extensions,
     };
     let aad = object.wrapping_aad(fs, object_key)?;
     enc::seal(&mut object.wrapped_inode_key, &wrap_key, &aad, &inode_key.0)?;

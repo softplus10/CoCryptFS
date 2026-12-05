@@ -4,7 +4,7 @@ use crate::{
     crypto::{self, SecretKey, encryption, kdf},
     format::{
         directory::Entry,
-        header::{Header, MAX_SIZE, ProtectedConfig},
+        header::{Extension, Header, MAX_SIZE, ProtectedConfig},
         inode::{self, InodeContent},
         metadata::Timestamp,
         snapshot::{Catalog, CatalogObject, MAX_SNAPSHOTS, SnapshotInfo, validate_name},
@@ -76,6 +76,12 @@ impl SnapshotView {
     }
 }
 
+pub(super) struct LoadedCatalog {
+    pub catalog: Catalog,
+    pub extensions: Vec<Extension>,
+    pub etag: String,
+}
+
 impl Volume {
     pub(super) fn snapshot_catalog_name(&self) -> String {
         format!("{}snapshots/catalog", self.prefix)
@@ -103,7 +109,7 @@ impl Volume {
         Ok(())
     }
 
-    pub(super) async fn read_snapshot_catalog(&self) -> Result<(Catalog, String)> {
+    pub(super) async fn read_snapshot_catalog(&self) -> Result<LoadedCatalog> {
         let name = self.snapshot_catalog_name();
         let stored = self
             .store
@@ -117,18 +123,24 @@ impl Volume {
         let key = kdf::derive(&self.master, &self.fs_id, kdf::Purpose::SnapshotCatalog)?;
         let plain = encryption::open(&object.protected, &key, &object.aad(&self.fs_id, &name)?)?;
         let catalog = Catalog::decode(&plain)?;
-        Ok((catalog, stored.etag))
+        Ok(LoadedCatalog {
+            catalog,
+            extensions: object.extensions,
+            etag: stored.etag,
+        })
     }
 
     pub(super) async fn publish_snapshot_catalog(
         &self,
         catalog: &Catalog,
+        extensions: &[Extension],
         expected: Option<&str>,
     ) -> Result<()> {
         let name = self.snapshot_catalog_name();
         let plain = Zeroizing::new(catalog.encode()?);
         let mut object = CatalogObject {
             protected: encryption::region(self.suite.clone())?,
+            extensions: extensions.to_vec(),
         };
         let key = kdf::derive(&self.master, &self.fs_id, kdf::Purpose::SnapshotCatalog)?;
         let aad = object.aad(&self.fs_id, &name)?;
@@ -161,7 +173,7 @@ impl Volume {
 
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
         self.validate_snapshot_header().await?;
-        Ok(self.read_snapshot_catalog().await?.0.snapshots)
+        Ok(self.read_snapshot_catalog().await?.catalog.snapshots)
     }
     pub async fn open_snapshot(&self, id: [u8; 16]) -> Result<SnapshotView> {
         let info = self
@@ -225,6 +237,7 @@ impl Volume {
             body.lease = None;
             let mut loaded = Loaded {
                 body,
+                object_extensions: source.object_extensions,
                 key: Arc::new(SecretKey::generate()?),
                 suite: source.suite,
                 etag: String::new(),
@@ -256,7 +269,11 @@ impl Volume {
         options.check()?;
         validate_name(name)?;
         self.validate_snapshot_header().await?;
-        let (mut catalog, etag) = self.read_snapshot_catalog().await?;
+        let LoadedCatalog {
+            mut catalog,
+            extensions,
+            etag,
+        } = self.read_snapshot_catalog().await?;
         if catalog.snapshots.iter().any(|s| s.name == name) {
             return Err(Error::Exists);
         }
@@ -272,6 +289,7 @@ impl Volume {
             root: self.root,
             inodes: tree.inodes.len() as u64,
             logical_bytes: tree.logical_bytes,
+            extensions: vec![],
         };
         let target = self.snapshot_volume(&info);
         let ids = tree.inodes.keys().map(|id| (*id, *id)).collect();
@@ -285,21 +303,27 @@ impl Volume {
         self.check_tree_etags(&tree).await?;
         catalog.snapshots.push(info.clone());
         catalog.snapshots.sort_by(|a, b| a.name.cmp(&b.name));
-        self.publish_snapshot_catalog(&catalog, Some(&etag)).await?;
+        self.publish_snapshot_catalog(&catalog, &extensions, Some(&etag))
+            .await?;
         Ok(info)
     }
 
     pub async fn delete_snapshot(&self, id: [u8; 16], options: SnapshotOptions) -> Result<()> {
         options.check()?;
         self.validate_snapshot_header().await?;
-        let (mut catalog, etag) = self.read_snapshot_catalog().await?;
+        let LoadedCatalog {
+            mut catalog,
+            extensions,
+            etag,
+        } = self.read_snapshot_catalog().await?;
         let index = catalog
             .snapshots
             .iter()
             .position(|s| s.id == id)
             .ok_or(Error::Missing)?;
         catalog.snapshots.remove(index);
-        self.publish_snapshot_catalog(&catalog, Some(&etag)).await
+        self.publish_snapshot_catalog(&catalog, &extensions, Some(&etag))
+            .await
     }
 
     /// Restore the complete saved tree under one new directory, with fresh inode

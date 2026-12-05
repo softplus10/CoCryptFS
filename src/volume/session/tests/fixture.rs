@@ -184,6 +184,7 @@ impl Server {
                 content: InodeContent::Inline(vec![]),
                 extensions: vec![],
             },
+            object_extensions: vec![],
             key: Arc::new(SecretKey::generate().unwrap()),
             suite: encryption::algorithm(1).unwrap(),
             etag: String::new(),

@@ -68,20 +68,31 @@ The catalog is required even when there are no snapshots. Missing, malformed or
 unauthenticated catalogs fail opening and GC; they are never treated as empty.
 No upgrade path is supplied for volumes lacking this required object.
 
-Catalog plaintext uses a canonical `COCFSSCT` v1 frame containing a name-sorted
-vector of up to 1,024 entries:
+Catalog plaintext uses a canonical `SMTFSSCT` v2 frame containing a name-sorted
+vector of up to 1,024 entries and forward-compatible extensions (pre-freeze v1
+catalogs are rejected):
 
 ```text
+Catalog {
+  snapshots: Vec<SnapshotInfo>,
+  extensions: Vec<Extension>,
+}
 SnapshotInfo {
   id:[u8;16], name:String, created:Timestamp, root:[u8;16],
-  inodes:u64, logical_bytes:u64
+  inodes:u64, logical_bytes:u64,
+  extensions: Vec<Extension>,
 }
 ```
 
-The `COCFSSCO` v1 envelope stores the AEAD descriptor, fresh nonce and ciphertext.
+The `SMTFSSCO` v2 envelope stores the AEAD descriptor, fresh nonce, ciphertext,
+and `extensions: Vec<Extension>`.
 Its key derives from the master key with filesystem-ID salt and HKDF info
-`CoCryptFS/v1/snapshot-catalog`. AAD uses domain `CoCryptFS/snapshot-catalog\0`,
-schema 1, the filesystem ID, full actual catalog key, algorithm and nonce.
+`SimultaFS/v1/snapshot-catalog`. AAD uses domain `SimultaFS/snapshot-catalog\0`,
+schema 2, the filesystem ID, full actual catalog key, algorithm, nonce, and
+envelope extensions. Extensions follow the object extension rules (at most 64
+entries, ascending kinds >= 0x8000, at most 4,096 bytes each; unknown optional
+extensions on `CatalogObject`, `Catalog`, and `SnapshotInfo` are preserved
+across catalog updates, and unknown required extensions are rejected).
 Names and summaries are encrypted; ciphertext is bounded to the existing metadata
 limit. Duplicate names/IDs, invalid timestamps, nil IDs and zero inode counts fail
 validation before a catalog can be published.

@@ -2,13 +2,13 @@
 
 Client-side encrypted filesystem with concurrent multi-client access. **Early development.**
 
-Formerly CoCryptFS. The binary and Rust crate are now `simultafs`; password-file
+Formerly CoCryptFS. The binary, Rust crate, default S3 prefix (`simultafs/`),
+wire format magics (`SMTFS*`), cryptographic domain labels (`SimultaFS/...`),
+and independent test vectors all use the SimultaFS identifiers. Password-file
 configuration uses `SIMULTAFS_PASSWORD_FILE` (the former
-`COCRYPTFS_PASSWORD_FILE` variable is no longer read). The default S3 prefix
-remains `cocryptfs/` so existing volumes remain at the same location; use
-`--prefix` to choose another. Stored format magic, cryptographic domain labels
-and independent test vectors retain their original identifiers. Historical
-benchmark reports retain the names used when they were recorded.
+`COCRYPTFS_PASSWORD_FILE` variable is no longer read). Use `--prefix` to choose
+a different S3 prefix. Historical benchmark reports retain the names used when
+they were recorded.
 
 SimultaFS is a Rust/FUSE filesystem targeting shared, S3-compatible object storage.
 The experimental `format` / `mount` commands provide encrypted S3-backed
@@ -167,11 +167,23 @@ rejected. Basic POSIX attributes and keyslot management are included; master-key
 rotation and revocation remain future work. The cryptographic integration has
 not received a security audit.
 
-This project is in development; backward format compatibility is not required.
-Inode v11 stores independent record keys in encrypted extents; new writes never
-reuse keys known to a clone. Previous experimental inode versions are rejected.
-Recreate disposable test volumes or export with the old client before upgrading.
-See the [object format](docs/object-format.md) and [file index](docs/file-index.md).
+### Storage format stability
+
+The current wire formats are frozen as the baseline SimultaFS storage schema:
+
+- Header `SMTFSHDR` / `SMTFSCFG` v4 ([header-format.md](docs/header-format.md))
+- Inode `SMTFSINO` / `SMTFSINB` v11 and data-chunk / pack-record v2 ([object-format.md](docs/object-format.md), [data-packs.md](docs/data-packs.md))
+- Directory payload `SMTFSDIR` v1/v2 and directory page `SMTFSDPG` v1 ([directory-index.md](docs/directory-index.md))
+- File index page `SMTFSFPG` v4 ([file-index.md](docs/file-index.md))
+- Snapshot catalog `SMTFSSCT` / `SMTFSSCO` v2 ([offline-snapshots.md](docs/offline-snapshots.md))
+
+Filenames are fixed as UTF-8 (1–255 bytes) and inode kinds are fixed to regular
+files, directories and symlinks (no FIFO/socket/device `mknod` kinds). Earlier
+pre-freeze experimental versions (header v1–v3, inode v1–v10, file-index v1–v3,
+snapshot catalog v1) remain rejected. Future format additions should prefer
+forward-compatible `Extension` records, new algorithm IDs, versioned frames or
+separate reserved object namespaces, and any breaking version bump requires a
+documented compatibility or migration path.
 
 ## Key management
 

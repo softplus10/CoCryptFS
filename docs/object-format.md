@@ -1,17 +1,17 @@
 # Inode v11 and data-chunk v2 formats
 
-Experimental; inode v1–v10 are rejected. Inode v11 stores independent record
+Frozen baseline inode and chunk schemas; pre-freeze inode v1–v10 are rejected. Inode v11 stores independent record
 IDs/keys in encrypted extent metadata so clones never retain a future-write key.
 It retains UUID packs, authenticated slice extents,
 encrypted file extent/version trees, sparse holes, link counts, symbolic links,
 directory leases and numeric POSIX metadata. Header remains v4.
-Code lives in `src/format/{header,inode,data_chunk}.rs`. The experimental
-[S3/FUSE layer](s3-fuse.md) implements inline directory entries and conditional
+Code lives in `src/format/{header,inode,data_chunk}.rs`. The
+[S3/FUSE layer](s3-fuse.md) implements inline directory entries, conditional
 object publication and basic POSIX metadata. Multi-object transactions remain deferred.
 
 ## Inode envelope
 
-`COCFSINO` + the 16-byte framing convention in [header format](header-format.md),
+`SMTFSINO` + the 16-byte framing convention in [header format](header-format.md),
 version 11, followed by canonical Postcard:
 
 ```
@@ -30,7 +30,7 @@ from that record key, never the inode key or a file-wide writer key. Wrapping
 and body profiles are independently described by the envelope. Creation currently
 uses the selected AEAD for both. Both supported AEADs are allowed for wrapping.
 
-Decrypted body has its own `COCFSINB` frame, version 11:
+Decrypted body has its own `SMTFSINB` frame, version 11:
 
 ```
 InodeBody {
@@ -59,7 +59,8 @@ ChunkSlice {
 ```
 
 Postcard enum tags: Inline=0, Chunks=1, Indexed=2. Kind: file=1, directory=2,
-symlink=3. Chunks and Indexed are regular-file-only. Directory payload encoding
+symlink=3 (special device/FIFO/socket kinds via `mknod` are not part of the
+format). Chunks and Indexed are regular-file-only. Directory payload encoding
 is specified in the [S3/FUSE guide](s3-fuse.md).
 
 Extents are ordered and nonoverlapping, within the authenticated file size.
@@ -75,7 +76,9 @@ extents, logical size <=i64::MAX. A physical chunk has 1 byte through 64 MiB
 plaintext (format safety bound); the current writer uses an 8 MiB target by
 default and never pads smaller writes. Publication promotes files to the
 [file index](file-index.md) before the flat limits are reached. Object extensions
-have at most 4,096 bytes each and otherwise follow the header extension rules.
+have at most 4,096 bytes each and otherwise follow the header extension rules;
+unknown optional extensions on both `InodeObject` and `InodeBody` are preserved
+across in-place updates and snapshot copies.
 
 For an 8 MiB record A with a 4 KiB overwrite at 1 MiB, the next inode contains
 A's unchanged prefix, a new 4 KiB record B, and A's unchanged suffix. Only B uploads;
@@ -147,13 +150,13 @@ AAD is raw domain then canonical Postcard tuple. Version is u16; expected chunk
 plaintext length is u32. `metadata` in these contexts excludes the region's own
 ciphertext. Every context binds the trusted filesystem ID and exact S3 key.
 
-- `CoCryptFS/inode-key\0`: `(11, fs_id, object_key,
+- `SimultaFS/inode-key\0`: `(11, fs_id, object_key,
   (wrapping_algorithm, wrapping_nonce, extensions))`.
-- `CoCryptFS/inode-body\0`: `(11, fs_id, object_key,
+- `SimultaFS/inode-body\0`: `(11, fs_id, object_key,
   (full_wrapped_key_region, body_algorithm, body_nonce, extensions))`.
-- `CoCryptFS/pack-record\0`: `(2, fs_id, object_key,
+- `SimultaFS/pack-record\0`: `(2, fs_id, object_key,
   (data_id, record_offset, common_algorithm, record_nonce, plaintext_length))`.
-- `CoCryptFS/data-chunk\0`: `(2, fs_id, object_key,
+- `SimultaFS/data-chunk\0`: `(2, fs_id, object_key,
   (common_algorithm, chunk_nonce, expected_plaintext_length))`.
 
 Record AAD uses the stable data ID, excluding inode ID and logical file

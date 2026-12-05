@@ -1,6 +1,6 @@
 # Header format v4
 
-Experimental, incompatible with v1–v3. Old versions are rejected, not migrated.
+Frozen baseline header schema; pre-freeze experimental versions v1–v3 are rejected.
 The stable locator is the S3 object key `header` (under a caller-selected prefix).
 All integers in the 16-byte framing prefix are little endian:
 
@@ -8,9 +8,7 @@ All integers in the 16-byte framing prefix are little endian:
 magic[8] | version:u16 | flags:u16=0 | payload_length:u32 | Postcard payload
 ```
 
-Frame magic retains `COCFS` from the former CoCryptFS name, preserving the fixed
-eight-byte field. Magic is `COCFSHDR` for Header and `COCFSCFG` for decrypted
-ProtectedConfig.
+Magic is `SMTFSHDR` for Header and `SMTFSCFG` for decrypted ProtectedConfig.
 Canonical Postcard encoding is required, including no trailing bytes. Struct
 field order and enum variant order are part of the schema. Rust memory layouts
 are never written to disk. IDs are stored as 16-byte values, not an allocation counter. New keyslot and
@@ -56,12 +54,15 @@ The root inode carries its own wrapped key; its key is not duplicated here.
 
 AAD is a raw domain prefix followed by the canonical Postcard tuple below:
 
-- `CoCryptFS/keyslot\0`: `(4, filesystem_id, slot_id, kdf, wrapping_algorithm,
+- `SimultaFS/keyslot\0`: `(4, filesystem_id, slot_id, kdf, wrapping_algorithm,
   wrapping_nonce, slot_extensions)`.
-- `CoCryptFS/header-config\0`: `(4, filesystem_id, keyslots, protected_algorithm,
+- `SimultaFS/header-config\0`: `(4, filesystem_id, keyslots, protected_algorithm,
   protected_nonce, header_extensions)`.
 
-Version is serialized as u16. Wrapped-key ciphertexts are bound by the protected
+Version is serialized as u16. Header AAD intentionally omits the S3 prefix/key so
+headers can be verified offline (`inspect --verify`); volume mount and restore
+enforce prefix binding by authenticating the root inode under its full S3 key.
+Wrapped-key ciphertexts are bound by the protected
 config's AAD; ciphertext is excluded from its own AAD. Modifying slots or public
 header metadata requires resealing the protected config with a fresh nonce.
 The unlock API selects one explicit slot; it does not run every supplied KDF.

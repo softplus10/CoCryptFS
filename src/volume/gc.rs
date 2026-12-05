@@ -223,7 +223,9 @@ impl Volume {
             logical_file_bytes: tree.logical_bytes,
             ..Default::default()
         };
-        let (catalog, catalog_etag) = self.read_snapshot_catalog().await?;
+        let loaded_catalog = self.read_snapshot_catalog().await?;
+        let catalog = loaded_catalog.catalog;
+        let catalog_etag = loaded_catalog.etag;
         let key = self.snapshot_catalog_name();
         mark(&mut live, &inventory, key.clone())?;
         if inventory[&key].etag != catalog_etag {
