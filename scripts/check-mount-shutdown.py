@@ -8,6 +8,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -46,7 +47,10 @@ def mounted(*options):
         mount = root/'mount space\\slash'
         mount.mkdir()
         helper = root/'fusermount'
-        delegate = '#!/bin/sh\nexec '+shlex.quote(helper_binary)+' "$@"\n'
+        command = shlex.quote(helper_binary)
+        if args.auto_unmount_only and os.environ.get('SIMULTAFS_FUSE_TRACE'):
+            command = 'strace -ff -s 256 -o '+shlex.quote(str(root/'trace'))+' '+command
+        delegate = '#!/bin/sh\nexec '+command+' "$@"\n'
         helper.write_text(delegate)
         helper.chmod(0o700)
         with open(root/'log', 'w+') as log:
@@ -59,6 +63,11 @@ def mounted(*options):
                 assert process.poll() is None, (root/'log').read_text()
                 assert (mount/'README.txt').read_text().startswith('SimultaFS')
                 yield process, mount, helper, root/'log', delegate
+            except BaseException:
+                print((root/'log').read_text(), file=sys.stderr)
+                for trace in root.glob('trace.*'):
+                    print(str(trace)+':\n'+trace.read_text()[-30000:], file=sys.stderr)
+                raise
             finally:
                 if is_mounted(mount):
                     subprocess.run([helper_binary, '-u', '-z', str(mount)], check=True)

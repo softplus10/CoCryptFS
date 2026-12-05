@@ -20,7 +20,7 @@ jobs:
       - run: cargo test --locked --all-targets
       - run: cargo build --locked
       - name: Install FUSE runtime
-        run: sudo apt-get update && sudo apt-get install -y fuse3
+        run: sudo apt-get update && sudo apt-get install -y fuse3 strace
       - name: FUSE mount smoke test
         run: |
           sudo modprobe fuse
@@ -28,7 +28,11 @@ jobs:
       - name: FUSE shutdown regressions
         run: python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs
       - name: AutoUnmount crash cleanup
-        run: sudo python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs --auto-unmount-only
+        run: |
+          if ! sudo python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs --auto-unmount-only; then
+            sudo env SIMULTAFS_FUSE_TRACE=1 python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs --auto-unmount-only
+            exit 1
+          fi
       - name: Root unmount retry without fusermount
         run: |
           test_binary=$(cargo test --locked --bin simultafs --no-run --message-format=json | python3 -c 'import json, sys; print([item["executable"] for line in sys.stdin if (item := json.loads(line)).get("executable")][0])')
