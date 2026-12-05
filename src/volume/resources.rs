@@ -98,7 +98,12 @@ impl Memory {
             self.bytes = bytes;
             extra.bytes = 0;
         } else {
-            self.resources.state.lock().unwrap().memory -= self.bytes - bytes;
+            let mut s = self
+                .resources
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            s.memory = s.memory.saturating_sub(self.bytes - bytes);
             self.bytes = bytes;
         }
         Ok(())
@@ -106,7 +111,12 @@ impl Memory {
 }
 impl Drop for Memory {
     fn drop(&mut self) {
-        self.resources.state.lock().unwrap().memory -= self.bytes;
+        let mut s = self
+            .resources
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        s.memory = s.memory.saturating_sub(self.bytes);
     }
 }
 pub(super) struct Spool {
@@ -149,11 +159,21 @@ impl Spool {
         let end = size.saturating_add(4095) / 4096 * 4096;
         self.ranges.truncate(end);
         let bytes = self.ranges.total_len();
-        self.resources.state.lock().unwrap().spool -= self.bytes - bytes;
+        let mut s = self
+            .resources
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        s.spool = s.spool.saturating_sub(self.bytes.saturating_sub(bytes));
         self.bytes = bytes;
     }
     pub fn clear(&mut self) {
-        self.resources.state.lock().unwrap().spool -= self.bytes;
+        let mut s = self
+            .resources
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        s.spool = s.spool.saturating_sub(self.bytes);
         self.bytes = 0;
         self.ranges.clear();
     }
@@ -218,5 +238,22 @@ mod tests {
         assert_eq!(resources.usage(), (0, 4096));
         spool.charge_many(&[(10, 10), (20, 10)]).unwrap();
         assert_eq!(resources.usage(), (0, 4096));
+    }
+
+    #[test]
+    fn memory_and_spool_drops_do_not_panic_when_mutex_is_poisoned() {
+        let resources = Arc::new(Resources::default());
+        let mem = resources.memory(4096).unwrap();
+        let mut spool = Spool::new(resources.clone());
+        spool.charge(0, 1).unwrap();
+        let poisoned = resources.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poisoned.state.lock().unwrap();
+            panic!("poison state mutex");
+        }));
+        drop(mem);
+        drop(spool);
+        let s = resources.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((s.memory, s.spool), (0, 0));
     }
 }

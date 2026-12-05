@@ -1,4 +1,9 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    fs::{DirBuilder, Permissions},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use clap::Args;
 use simultafs::storage::s3::{Connection, ConnectionConfig, ConnectionError};
@@ -74,4 +79,83 @@ pub(super) struct KeyArgs {
     /// Keyslot UUID. Required when the header has more than one slot.
     #[arg(long)]
     pub(super) slot: Option<uuid::Uuid>,
+}
+
+/// Ensure a local plaintext staging directory exists as a non-symlink directory
+/// owned by the current user (or root) with strict 0o700 permissions.
+pub(super) fn prepare_private_cache_dir(path: &Path) -> Result<PathBuf, ConnectionError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    "cache directory must be a real directory, not a symlink or file".into(),
+                );
+            }
+            let euid = unsafe { libc::geteuid() };
+            if euid != 0 && meta.uid() != euid {
+                return Err("cache directory must be owned by the current user".into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::set_permissions(path, Permissions::from_mode(0o700))?;
+    let canonical = path.canonicalize()?;
+    let meta = std::fs::symlink_metadata(&canonical)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("cache directory must be a real directory".into());
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        return Err("failed to enforce 0700 permissions on cache directory".into());
+    }
+    Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "simultafs-cache-test-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn prepare_private_cache_dir_enforces_0700_and_rejects_symlinks_or_files() {
+        let base = unique_temp("create");
+        let nested = base.join("nested");
+        let prepared = prepare_private_cache_dir(&nested).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&prepared).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        // Existing permissive directory is tightened to 0700.
+        std::fs::set_permissions(&prepared, Permissions::from_mode(0o755)).unwrap();
+        let tightened = prepare_private_cache_dir(&prepared).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&tightened).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        // Regular file is rejected.
+        let file = base.join("regular");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(prepare_private_cache_dir(&file).is_err());
+
+        // Symlink to a directory is rejected.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&prepared, &link).unwrap();
+        assert!(prepare_private_cache_dir(&link).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

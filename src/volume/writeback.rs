@@ -114,9 +114,9 @@ struct Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        let mut state = self.queue.state.lock().unwrap();
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = state.entries.get_mut(&self.id) {
-            entry.waiters -= 1;
+            entry.waiters = entry.waiters.saturating_sub(1);
         }
         Writeback::prune_one(&mut state, self.id);
     }

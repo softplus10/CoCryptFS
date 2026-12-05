@@ -5,7 +5,7 @@ use clap::Args as ClapArgs;
 use simultafs::{format::inode, storage::s3::ConnectionError, volume::Volume};
 
 use super::{
-    args::{S3Args, connection},
+    args::{S3Args, connection, prepare_private_cache_dir},
     password_input,
 };
 
@@ -79,15 +79,13 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         let source = resolve(&volume, &source).await?;
         let parent = resolve(&volume, parents).await?;
         if args.for_share {
+            let cache_dir = prepare_private_cache_dir(
+                args.cache_dir
+                    .as_deref()
+                    .ok_or("--for-share requires --cache-dir")?,
+            )?;
             volume
-                .clone_file_for_share(
-                    source,
-                    parent,
-                    name,
-                    args.cache_dir
-                        .as_deref()
-                        .ok_or("--for-share requires --cache-dir")?,
-                )
+                .clone_file_for_share(source, parent, name, &cache_dir)
                 .await?;
         } else {
             volume.clone_file(source, parent, name).await?;

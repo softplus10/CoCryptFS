@@ -384,6 +384,18 @@ impl Volume {
         new_name: &str,
         no_replace: bool,
     ) -> Result<()> {
+        self.rename_entry(parent, name, new_parent, new_name, no_replace)
+            .await?;
+        Ok(())
+    }
+    pub async fn rename_entry(
+        &self,
+        parent: [u8; 16],
+        name: &str,
+        new_parent: [u8; 16],
+        new_name: &str,
+        no_replace: bool,
+    ) -> Result<Entry> {
         validate_name(name)?;
         validate_name(new_name)?;
         let source = self.lookup(parent, name).await?.ok_or(Error::Missing)?;
@@ -392,10 +404,10 @@ impl Volume {
             return Err(Error::Exists);
         }
         if parent == new_parent && name == new_name {
-            return Ok(());
+            return Ok(source);
         }
         if target.as_ref().is_some_and(|e| e.id == source.id) {
-            return Ok(());
+            return Ok(source);
         }
         if let Some(t) = &target {
             match (source.kind == inode::DIRECTORY, t.kind == inode::DIRECTORY) {
@@ -500,6 +512,10 @@ impl Volume {
             Ok(())
         }
         .await;
-        self.unlock_directories(held, result).await
+        self.unlock_directories(held, result).await?;
+        Ok(Entry {
+            name: new_name.into(),
+            ..source
+        })
     }
 }

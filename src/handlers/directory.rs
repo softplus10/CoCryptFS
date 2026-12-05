@@ -112,13 +112,17 @@ impl S3Filesystem {
             if flags.bits() & !libc::RENAME_NOREPLACE != 0 {
                 return Err(Error::Unsupported);
             }
-            self.runtime.block_on(self.volume.rename(
+            let moved = self.runtime.block_on(self.volume.rename_entry(
                 self.node(parent)?.id,
                 name.to_str().ok_or(Error::Invalid)?,
                 self.node(newparent)?.id,
                 newname.to_str().ok_or(Error::Invalid)?,
                 flags.bits() != 0,
-            ))
+            ))?;
+            if moved.kind == inode::DIRECTORY {
+                self.reparent_node(moved.id, newparent);
+            }
+            Ok(())
         });
     }
     pub(super) fn handle_link(
