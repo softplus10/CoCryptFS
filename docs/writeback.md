@@ -184,10 +184,14 @@ waiting for the FUSE connection, draining writeback, or stopping the runtime.
 Open files, directories (including shell working directories) and mappings can
 keep the FUSE connection alive after detachment; close them to let shutdown finish.
 An unmount request failure is logged and another termination signal retries it.
-Retries use fusermount because fuser 0.19 consumes its unmount handle even on
-failure. The original Linux mount ID is checked before requesting unmount; a
-missing, unknown, ambiguous or replaced mount is never blindly retried. An
-already-detached path is left alone. Successful session completion supersedes an
+Because fuser 0.19 consumes its unmount handle even on failure, recovery
+repeats its Linux unmount syscall and falls back to fusermount on EPERM. Root can
+therefore retry without a helper binary. The original Linux mount ID is checked
+before requesting unmount; an unknown or ambiguous identity is never blindly
+retried. An already-detached path or a replacement mount is left alone and moves
+shutdown to the FUSE connection wait. The monitor keeps observing detachment
+after a failed request too, so external cleanup updates the phase without needing
+another signal. Successful session completion supersedes an
 earlier request error, and the final writeback result is always inspected.
 
 There is no forced-exit deadline by default. `--shutdown-timeout SECONDS`
@@ -231,8 +235,10 @@ repeated signals cannot interrupt draining; remount verifies signal-drained data
 failed shutdown is nonzero for both external unmount and signals; an optional
 process deadline bounds blocked commits. `scripts/check-mount-shutdown.py`
 checks open-directory waits, deadline expiry, unmount failure/retry and races,
-replacement-mount protection, and (in its root-only mode) AutoUnmount after
-SIGKILL with both access policies. The ordinary CI job runs these FUSE checks;
+replacement-mount protection, phase updates after external detachment, and (in
+its root-only mode) AutoUnmount after SIGKILL with both access policies. An
+additional ignored Rust test exercises root recovery with a nonexistent helper;
+CI runs it explicitly as root. The ordinary CI job runs these FUSE checks;
 the S3 integration workflow runs the gated writeback script on pull requests
 and manual dispatches.
 The release build also passed a 1 GiB plus 171-small-file close-only workload,

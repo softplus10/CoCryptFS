@@ -29,3 +29,7 @@ jobs:
         run: python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs
       - name: AutoUnmount crash cleanup
         run: sudo python3 scripts/check-mount-shutdown.py --binary target/debug/simultafs --auto-unmount-only
+      - name: Root unmount retry without fusermount
+        run: |
+          test_binary=$(cargo test --locked --bin simultafs --no-run --message-format=json | python3 -c 'import json, sys; print([item["executable"] for line in sys.stdin if (item := json.loads(line)).get("executable")][0])')
+          sudo env FUSERMOUNT_PATH="$RUNNER_TEMP/nonexistent-fusermount" "$test_binary" --ignored --exact cmd::mount_session::tests::root_retry_without_helper

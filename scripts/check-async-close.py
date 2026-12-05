@@ -37,7 +37,8 @@ known = set()
 gates = {}
 denied = set()
 lock = threading.Lock()
-expect_disconnect = threading.Event()
+active_requests = {}
+expected_disconnects = set()
 
 class Proxy(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -51,40 +52,50 @@ class Proxy(http.server.BaseHTTPRequestHandler):
 
     def forward(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        request_id = object()
         with lock:
             if self.command == 'PUT':
                 known.add(self.path)
             gate = gates.get(self.path) if self.command == 'PUT' else None
             deny = self.command == 'PUT' and self.path in denied
-        if gate:
-            gate[0].set()
-            assert gate[1].wait(timeout=30), 'test gate was never released'
-        if deny:
-            data = b'<Error><Code>AccessDenied</Code></Error>'
-            self.send_response(403)
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
-        connection = http.client.HTTPConnection(upstream.hostname, upstream.port or 80, timeout=30)
+            if gate:
+                active_requests[request_id] = self.path
         try:
-            connection.request(self.command, self.path, body=body, headers=dict(self.headers))
-            response = connection.getresponse()
-            data = response.read()
-            self.send_response(response.status)
-            for key, value in response.getheaders():
-                if key.lower() not in ('connection', 'transfer-encoding', 'content-length'):
-                    self.send_header(key, value)
-            self.send_header('Content-Length', response.getheader('Content-Length', '0')
-                             if self.command == 'HEAD' else str(len(data)))
-            self.end_headers()
-            if self.command != 'HEAD':
+            if gate:
+                gate[0].set()
+                assert gate[1].wait(timeout=30), 'test gate was never released'
+            if deny:
+                data = b'<Error><Code>AccessDenied</Code></Error>'
+                self.send_response(403)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
                 self.wfile.write(data)
+                return
+            connection = http.client.HTTPConnection(upstream.hostname, upstream.port or 80, timeout=30)
+            try:
+                connection.request(self.command, self.path, body=body, headers=dict(self.headers))
+                response = connection.getresponse()
+                data = response.read()
+                self.send_response(response.status)
+                for key, value in response.getheaders():
+                    if key.lower() not in ('connection', 'transfer-encoding', 'content-length'):
+                        self.send_header(key, value)
+                self.send_header('Content-Length', response.getheader('Content-Length', '0')
+                                 if self.command == 'HEAD' else str(len(data)))
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(data)
+            finally:
+                connection.close()
         except (BrokenPipeError, ConnectionResetError):
-            if not expect_disconnect.is_set():
+            with lock:
+                expected = request_id in expected_disconnects
+            if not expected:
                 raise
         finally:
-            connection.close()
+            with lock:
+                active_requests.pop(request_id, None)
+                expected_disconnects.discard(request_id)
 
     do_GET = do_PUT = do_HEAD = do_DELETE = forward
 
@@ -276,12 +287,26 @@ try:
         before = log_path.read_text().count('mount shutdown deadline exceeded')
         started = time.monotonic()
         try:
-            expect_disconnect.set()  # Forced exit closes in-flight HTTP streams.
+            with lock:
+                expected = {request for request, path in active_requests.items() if path == key}
+                assert expected, 'deadline PUT is no longer blocked'
+                expected_disconnects.update(expected)  # Only these live requests may disconnect.
             stop(expect_error=True, sig=sig)
             assert time.monotonic()-started < 4, 'deadline did not bound process shutdown'
             assert log_path.read_text().count('mount shutdown deadline exceeded') > before
         finally:
             release.set()
+            def completed():
+                with lock:
+                    return expected.isdisjoint(active_requests)
+            wait(completed, 'deadline PUT did not finish or clear its disconnect expectation')
+    assert not expected_disconnects
+    start()
+    fd, _ = create('after-deadline')
+    os.write(fd, b'normal I/O after expected disconnects')
+    os.fsync(fd)
+    os.close(fd)
+    stop()
     print('Async close checks passed: last-close ownership, cross-file progress, fsync barrier, '
           'unmount/INT/TERM/HUP drain, repeated signals, remount persistence, deferred errors, '
           'explicit retry, failed signal shutdown, whole-process deadline', flush=True)

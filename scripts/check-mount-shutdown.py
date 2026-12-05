@@ -125,9 +125,30 @@ else:
         exited(process, mount, log)
         assert 'after an earlier unmount error' in log.read_text()
 
+    # A failed request must keep observing subsequent external detachment,
+    # even when no further signal arrives and an open FD delays FUSE destroy.
     with mounted() as (process, mount, helper, log, delegate):
-        helper.write_text('#!/bin/sh\nif [ "$1" = "-u" ]; then '+shlex.quote(helper_binary)
-                          +' -u "$5"; fi\n'+delegate.split('\n', 1)[1])
+        fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            helper.write_text('#!/bin/sh\nif [ "$1" = "-u" ]; then exit 1; fi\n'+delegate.split('\n', 1)[1])
+            process.send_signal(signal.SIGTERM)
+            wait(lambda: 'signal-triggered unmount failed' in log.read_text(), 'failure not logged')
+            subprocess.run([helper_binary, '-u', '-z', str(mount)], check=True)
+            wait(lambda: 'mount shutdown: waiting for FUSE connection' in log.read_text(),
+                 'failed request hid external detachment')
+            process.send_signal(signal.SIGHUP)
+            wait(lambda: 'mount shutdown still in progress: waiting for FUSE connection' in log.read_text(),
+                 'repeated signal did not report the FUSE wait')
+            assert log.read_text().count('signal-triggered unmount failed') == 1
+            assert log.read_text().count('; requesting unmount') == 1
+            assert process.poll() is None
+        finally:
+            os.close(fd)
+        exited(process, mount, log)
+
+    with mounted() as (process, mount, helper, log, delegate):
+        helper.write_text('#!/bin/sh\nfor target do :; done\nif [ "$1" = "-u" ]; then '+shlex.quote(helper_binary)
+                          +' -u "$target"; fi\n'+delegate.split('\n', 1)[1])
         process.send_signal(signal.SIGTERM)
         exited(process, mount, log)
         assert 'signal-triggered unmount failed' in log.read_text(), log.read_text()
@@ -148,7 +169,14 @@ else:
                                                stderr=subprocess.DEVNULL)
                 wait(lambda: os.path.ismount(mount), 'replacement mount did not start')
                 process.send_signal(signal.SIGTERM)
-                wait(lambda: 'mount identity changed' in log.read_text(), 'replacement was not protected')
+                wait(lambda: 'mount shutdown: waiting for FUSE connection' in log.read_text(),
+                     'replacement left shutdown in Unmount phase')
+                failures = log.read_text().count('signal-triggered unmount failed')
+                assert failures == int(failed_request), log.read_text()
+                process.send_signal(signal.SIGHUP)
+                wait(lambda: 'mount shutdown still in progress: waiting for FUSE connection' in log.read_text(),
+                     'replacement did not report the FUSE wait')
+                assert log.read_text().count('signal-triggered unmount failed') == failures
                 assert replacement.poll() is None and os.path.ismount(mount)
             finally:
                 os.close(fd)

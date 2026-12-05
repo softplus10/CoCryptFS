@@ -1,5 +1,6 @@
 //! Foreground FUSE sessions with orderly termination and optional forced exit.
 use std::{
+    ffi::CString,
     io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -58,8 +59,8 @@ impl Drop for FinishShutdown<'_> {
     }
 }
 
-// fuser 0.19 consumes its mount handle even if unmount fails. Recovery uses
-// fusermount only while the original mount ID still occupies this path.
+// fuser 0.19 consumes its mount handle even if unmount fails. Recovery mirrors
+// its syscall/helper choice, only while the original mount still occupies this path.
 struct UnmountRequest {
     first: Option<SessionUnmounter>,
     mountpoint: PathBuf,
@@ -80,6 +81,12 @@ impl UnmountRequest {
         match (self.mount_id, current) {
             (_, None) => return Ok(()), // Already detached by another caller.
             (Some(original), Some(current)) if original == current => {}
+            (Some(_), Some(_)) => {
+                log::info!(
+                    "mount identity changed; leaving replacement untouched and waiting for the original FUSE connection to end"
+                );
+                return Ok(());
+            }
             _ => {
                 return Err(io::Error::other(
                     "mount identity changed or is unknown; refusing to unmount a different filesystem",
@@ -89,32 +96,47 @@ impl UnmountRequest {
         if let Some(mut first) = self.first.take() {
             return first.unmount();
         }
-        let helpers = std::env::var_os("FUSERMOUNT_PATH")
-            .map(|path| vec![path])
-            .unwrap_or_else(|| vec!["fusermount3".into(), "fusermount".into()]);
-        for helper in helpers {
-            let output = match Command::new(helper)
-                .args(["-u", "-q", "-z", "--"])
-                .arg(&self.mountpoint)
-                .output()
-            {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                result => result?,
-            };
-            if output.status.success() {
-                return Ok(());
-            }
-            return Err(io::Error::other(format!(
-                "fusermount retry failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "fusermount helper unavailable for retry",
-        ))
+        retry_unmount(&self.mountpoint)
     }
+}
+
+fn retry_unmount(mountpoint: &Path) -> io::Result<()> {
+    // Match fuser's direct Linux unmount path, including for root without a
+    // fusermount binary. Unprivileged callers fall back to the setuid helper.
+    let path = CString::new(mountpoint.as_os_str().as_bytes())?;
+    // SAFETY: path is NUL-terminated and remains valid through the syscall.
+    if unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EPERM) {
+        return Err(error);
+    }
+    let helpers = std::env::var_os("FUSERMOUNT_PATH")
+        .map(|path| vec![path])
+        .unwrap_or_else(|| vec!["fusermount3".into(), "fusermount".into()]);
+    for helper in helpers {
+        let output = match Command::new(helper)
+            .args(["-u", "-q", "-z", "--"])
+            .arg(mountpoint)
+            .output()
+        {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if output.status.success() {
+            return Ok(());
+        }
+        return Err(io::Error::other(format!(
+            "fusermount retry failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "fusermount helper unavailable for retry",
+    ))
 }
 
 fn mount_id(mountpoint: &Path) -> io::Result<Option<u64>> {
@@ -175,22 +197,21 @@ pub(super) fn mount<FS: Filesystem>(
         let worker = thread::Builder::new()
             .name("mount-signals".into())
             .spawn_scoped(scope, move || {
-                let mut detached = false;
                 let mut requested = false;
                 let mut failed = false;
                 for signal in signals.forever() {
-                    if requested {
+                    let needs_unmount = shutdown.needs_unmount();
+                    if requested || !needs_unmount {
                         shutdown.report();
                     }
                     requested = true;
-                    if detached {
+                    if !needs_unmount {
                         continue;
                     }
                     shutdown.begin(Phase::Unmount);
                     log::info!("received signal {signal}; requesting unmount");
                     match unmounter.request() {
                         Ok(()) => {
-                            detached = true;
                             shutdown.begin(Phase::Fuse);
                         }
                         Err(error) => {
@@ -213,4 +234,34 @@ pub(super) fn mount<FS: Filesystem>(
         }
         result
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires root, /dev/fuse and FUSERMOUNT_PATH set to a nonexistent helper"]
+    fn root_retry_without_helper() {
+        // SAFETY: geteuid has no pointer arguments or preconditions.
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let helper = std::env::var_os("FUSERMOUNT_PATH").expect("set a nonexistent helper path");
+        assert!(!Path::new(&helper).exists());
+        struct Empty;
+        impl Filesystem for Empty {}
+
+        let path = std::env::temp_dir().join(format!(
+            "simultafs-root-retry-{}",
+            uuid::Uuid::from_bytes(simultafs::crypto::random_uuid().unwrap())
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let mut session = Session::new(Empty, &path, &Config::default()).unwrap();
+        let mut request = UnmountRequest::new(session.unmount_callable(), &path);
+        // Exercise the recovery state after fuser's one-shot handle was consumed.
+        drop(request.first.take());
+        request.request().unwrap();
+        assert_eq!(mount_id(&path).unwrap(), None);
+        drop(session);
+        std::fs::remove_dir(path).unwrap();
+    }
 }

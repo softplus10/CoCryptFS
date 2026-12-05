@@ -70,6 +70,10 @@ impl Shutdown {
         );
     }
 
+    pub(crate) fn needs_unmount(&self) -> bool {
+        self.state.lock().unwrap().phase == Phase::Unmount
+    }
+
     pub(crate) fn finish(&self) {
         self.state.lock().unwrap().finished = true;
         self.changed.notify_all();
@@ -94,9 +98,10 @@ impl Shutdown {
                 wait = wait.min(remaining);
             }
             state = self.changed.wait_timeout(state, wait).unwrap().0;
-            if !state.finished && state.started.is_none() {
+            if !state.finished && state.phase < Phase::Fuse {
                 drop(state);
-                // Observe external lazy unmounts too: open FDs may delay destroy.
+                // Keep observing after a failed request too: an external lazy
+                // unmount can detach the mount while open FDs delay destroy.
                 if detached() {
                     self.begin(Phase::Fuse);
                 }
