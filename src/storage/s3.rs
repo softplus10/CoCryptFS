@@ -7,7 +7,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use aws_sdk_s3::{
     Client,
-    config::{BehaviorVersion, Credentials, Region, timeout::TimeoutConfig},
+    config::{
+        BehaviorVersion, Credentials, Region, RequestChecksumCalculation, retry::RetryConfig,
+        timeout::TimeoutConfig,
+    },
 };
 
 /// Provider-neutral S3 connection settings. Credentials come from S3_* variables.
@@ -27,11 +30,24 @@ pub struct ConnectionConfig {
 pub struct Connection {
     client: Client,
     bucket: String,
+    timeout: Duration,
     data_requests: Arc<Semaphore>,
     control_requests: Arc<Semaphore>,
 }
 
 pub type ConnectionError = Box<dyn Error + Send + Sync>;
+
+fn attempt_timeout(total: Duration) -> Duration {
+    (total / 2).max(Duration::from_millis(1))
+}
+
+fn should_readback(status: Option<u16>) -> bool {
+    match status {
+        None => true,
+        Some(408 | 409 | 412 | 429 | 500..=599) => true,
+        Some(_) => false,
+    }
+}
 
 impl Connection {
     pub fn with_request_limit(mut self, limit: usize) -> Result<Self, ConnectionError> {
@@ -55,6 +71,13 @@ impl Connection {
     /// Read S3 credentials and construct a pooled S3 client.
     /// This does not create a bucket or access any objects.
     pub fn new(config: ConnectionConfig) -> Result<Self, ConnectionError> {
+        let credentials = s3_credentials()?;
+        Self::with_credentials(config, credentials)
+    }
+    fn with_credentials(
+        config: ConnectionConfig,
+        credentials: Credentials,
+    ) -> Result<Self, ConnectionError> {
         if config.bucket.trim().is_empty() {
             return Err("bucket must not be empty".into());
         }
@@ -64,16 +87,18 @@ impl Connection {
         if config.region.trim().is_empty() {
             return Err("region must not be empty".into());
         }
-        let credentials = s3_credentials()?;
+        let attempt = attempt_timeout(config.timeout);
         let timeouts = TimeoutConfig::builder()
-            .connect_timeout(config.timeout.min(Duration::from_secs(5)))
+            .connect_timeout(attempt.min(Duration::from_secs(5)))
+            .operation_attempt_timeout(attempt)
             .operation_timeout(config.timeout)
             .build();
         let mut builder = aws_sdk_s3::config::Builder::new()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new(config.region))
             .credentials_provider(credentials)
-            .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(3))
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .retry_config(RetryConfig::adaptive().with_max_attempts(3))
             .force_path_style(config.force_path_style)
             .timeout_config(timeouts);
         if let Some(endpoint) = config.endpoint_url {
@@ -82,6 +107,7 @@ impl Connection {
         Ok(Self {
             client: Client::from_conf(builder.build()),
             bucket: config.bucket,
+            timeout: config.timeout,
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
         })
@@ -278,6 +304,8 @@ impl Connection {
         range: Option<(u64, u64)>,
     ) -> Result<Option<StoredObject>, ConnectionError> {
         let _permit = self.request(data).await?;
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let chunk_timeout = attempt_timeout(self.timeout);
         let mut request = self.client.get_object().bucket(&self.bucket).key(key);
         if let Some((start, end)) = range {
             request = request.range(format!("bytes={start}-{}", end - 1));
@@ -309,7 +337,15 @@ impl Connection {
         }
         let etag = response.e_tag().ok_or("S3 response lacks ETag")?.to_owned();
         let mut bytes = Vec::new();
-        while let Some(part) = response.body.try_next().await? {
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("S3 GET body stream timed out".into());
+            }
+            let part = tokio::time::timeout(remaining.min(chunk_timeout), response.body.try_next())
+                .await
+                .map_err(|_| "S3 GET body stream timed out")??;
+            let Some(part) = part else { break };
             if part.len() > limit.saturating_sub(bytes.len()) {
                 return Err("S3 object exceeds read limit".into());
             }
@@ -359,31 +395,59 @@ impl Connection {
             None => request.if_none_match("*"),
         };
         let started = std::time::Instant::now();
-        let result = request.send().await;
+        // Uploading a pack can legitimately use most of the operation budget on
+        // a slow uplink. Preserve the total/connect timeouts, but do not restart
+        // the upload halfway through that budget.
+        let put_timeouts = self
+            .client
+            .config()
+            .timeout_config()
+            .map(TimeoutConfig::to_builder)
+            .unwrap_or_else(TimeoutConfig::builder)
+            .disable_operation_attempt_timeout()
+            .build();
+        let result = request
+            .customize()
+            .config_override(aws_sdk_s3::config::Builder::new().timeout_config(put_timeouts))
+            .send()
+            .await;
         drop(permit);
         match result {
             Ok(r) => Ok(PutResult::Applied(
                 r.e_tag().ok_or("S3 PUT response lacks ETag")?.to_owned(),
             )),
             Err(e) => {
-                let conflict = e
-                    .raw_response()
-                    .is_some_and(|r| matches!(r.status().as_u16(), 409 | 412));
+                let status = e.raw_response().map(|r| r.status().as_u16());
+                let conflict = matches!(status, Some(409 | 412));
                 if !conflict {
                     log::warn!(
                         "S3 PUT failed: class={}, bytes={}, elapsed={:?}, status={:?}, error={e:?}",
                         if data { "data" } else { "metadata" },
                         bytes.len(),
                         started.elapsed(),
-                        e.raw_response().map(|r| r.status().as_u16()),
+                        status,
                     );
                 }
-                // A matching readback is safe even when the original result was ambiguous.
-                if let Ok(Some(current)) = self.get_class(key, bytes.len(), data, None).await
-                    && current.bytes.as_slice() == bytes.as_ref()
-                {
-                    log::info!("S3 PUT confirmed by exact-byte readback after failed response");
-                    return Ok(PutResult::Applied(current.etag));
+                // Exact-byte readback resolves ambiguous/retried failures (including a
+                // lost 200 whose retry returned 409/412), while skipping deterministic
+                // client/auth rejections such as 400/401/403/404.
+                if should_readback(status) {
+                    match self.get_class(key, bytes.len(), data, None).await {
+                        Ok(Some(current)) if current.bytes.as_slice() == bytes.as_ref() => {
+                            log::info!(
+                                "S3 PUT confirmed by exact-byte readback after failed response"
+                            );
+                            return Ok(PutResult::Applied(current.etag));
+                        }
+                        Ok(_) => {}
+                        Err(readback_error) => {
+                            log::warn!(
+                                "S3 PUT readback failed: class={}, status={:?}, error={readback_error}",
+                                if data { "data" } else { "metadata" },
+                                status,
+                            );
+                        }
+                    }
                 }
                 if conflict {
                     Ok(PutResult::Conflict)
@@ -401,29 +465,350 @@ impl Connection {
         Self::test_client_attempts(endpoint, 1)
     }
     pub(crate) fn test_client_attempts(endpoint: &str, attempts: u32) -> Self {
+        let timeout = Duration::from_secs(10);
+        let attempt = attempt_timeout(timeout);
         let config = aws_sdk_s3::config::Builder::new()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .credentials_provider(Credentials::new("test", "test", None, None, "unit test"))
             .endpoint_url(endpoint)
             .force_path_style(true)
-            .request_checksum_calculation(
-                aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
-            )
-            .retry_config(
-                aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(attempts),
-            )
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .retry_config(RetryConfig::standard().with_max_attempts(attempts))
             .timeout_config(
                 TimeoutConfig::builder()
-                    .operation_timeout(Duration::from_secs(10))
+                    .connect_timeout(attempt.min(Duration::from_secs(5)))
+                    .operation_attempt_timeout(attempt)
+                    .operation_timeout(timeout)
                     .build(),
             )
             .build();
         Self {
             client: Client::from_conf(config),
             bucket: "test".into(),
+            timeout,
             data_requests: Arc::new(Semaphore::new(60)),
             control_requests: Arc::new(Semaphore::new(4)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn prod_connection(endpoint: String, timeout: Duration) -> Connection {
+        let partition = aws_sdk_s3::config::retry::RetryPartition::custom(endpoint.clone()).build();
+        let mut connection = Connection::with_credentials(
+            ConnectionConfig {
+                bucket: "test".into(),
+                region: "us-east-1".into(),
+                endpoint_url: Some(endpoint),
+                force_path_style: true,
+                timeout,
+            },
+            Credentials::new("test", "test", None, None, "unit test"),
+        )
+        .unwrap();
+        // Each loopback server is an independent workload. Do not let a 429 in
+        // one test rate-limit another test's initial request before it is sent.
+        connection.client = Client::from_conf(
+            connection
+                .client
+                .config()
+                .to_builder()
+                .retry_partition(partition)
+                .build(),
+        );
+        connection
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before HTTP headers completed");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before HTTP body completed");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        (headers, body)
+    }
+
+    #[tokio::test]
+    async fn production_client_omits_unsolicited_put_checksums() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nETag: \"etag-1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            (headers, body)
+        });
+
+        let conn = prod_connection(endpoint, Duration::from_secs(5));
+        let result = conn.put("key", b"payload".to_vec(), None).await.unwrap();
+        assert!(matches!(result, PutResult::Applied(ref e) if e == "\"etag-1\""));
+
+        let (headers, body) = server.await.unwrap();
+        let lower = headers.to_ascii_lowercase();
+        assert_eq!(body, b"payload");
+        assert!(
+            !lower.contains("x-amz-checksum-"),
+            "unexpected checksum header: {headers}"
+        );
+        assert!(
+            !lower.contains("x-amz-trailer:"),
+            "unexpected trailer header: {headers}"
+        );
+        assert!(
+            !lower.contains("trailer"),
+            "unexpected streaming trailer encoding: {headers}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_put_uses_more_than_half_the_operation_budget_without_retrying() {
+        for data in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let payload = vec![73; 8 * 1024 * 1024];
+            let expected_len = payload.len();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // Delay draining the request body beyond the normal two-second
+                // attempt budget, simulating a slow receiver/uplink.
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                let (headers, body) = read_http_request(&mut stream).await;
+                assert!(headers.starts_with("PUT "));
+                assert_eq!(body.len(), expected_len);
+                assert!(body.iter().all(|&byte| byte == 73));
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nETag: \"slow-put\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err(),
+                    "slow PUT should not trigger a retry or readback"
+                );
+            });
+            let conn = prod_connection(endpoint, Duration::from_secs(4));
+            let started = std::time::Instant::now();
+            let result = conn.put_class("slow", payload, None, data).await.unwrap();
+            assert!(matches!(result, PutResult::Applied(ref e) if e == "\"slow-put\""));
+            assert!(started.elapsed() > Duration::from_secs(2));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_put_still_obeys_the_total_operation_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stalled, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut stalled).await;
+            assert!(headers.starts_with("PUT "));
+            // Keep the PUT response pending until its total timeout triggers
+            // the separate exact-byte readback request.
+            let (mut readback, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut readback).await;
+            assert!(headers.starts_with("GET "));
+            readback
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let conn = prod_connection(endpoint, Duration::from_secs(1));
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            conn.put_data("stalled", b"payload".to_vec(), None),
+        )
+        .await
+        .expect("PUT must remain bounded by its total timeout");
+        assert!(result.is_err());
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("mock PUT/readback server must finish")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_body_stream_times_out_when_stalled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nETag: \"stalled\"\r\nContent-Length: 100\r\n\r\nabc",
+                )
+                .await
+                .unwrap();
+            let _ = done_rx.await;
+        });
+
+        let conn = prod_connection(endpoint, Duration::from_millis(600));
+        let started = std::time::Instant::now();
+        let err = conn.get("stalled", 1024).await.err().unwrap();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stalled body took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hung_first_attempt_times_out_and_retries_successfully() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut first).await;
+            // Hold the first attempt open so operation_attempt_timeout triggers a retry.
+            let (mut second, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut second).await;
+            second
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nETag: \"e2\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+            let _ = done_rx.await;
+            drop(first);
+        });
+
+        let conn = prod_connection(endpoint, Duration::from_secs(3));
+        let stored = conn.get("retry-me", 1024).await.unwrap().unwrap();
+        assert_eq!(stored.bytes, b"ok");
+        assert_eq!(stored.etag, "\"e2\"");
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deterministic_put_client_errors_skip_readback_while_ambiguous_errors_readback() {
+        for status in ["400 Bad Request", "403 Forbidden", "404 Not Found"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let server_status = status.to_owned();
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_http_request(&mut stream).await;
+                    let response = format!(
+                        "HTTP/1.1 {server_status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let conn = prod_connection(endpoint, Duration::from_secs(5));
+            assert!(conn.put("denied", b"data".to_vec(), None).await.is_err());
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                1,
+                "expected no GET readback for {status}"
+            );
+            server.abort();
+        }
+
+        // 412 and 500 remain eligible for exact-byte readback confirmation.
+        for status in ["412 Precondition Failed", "500 Internal Server Error"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let status = status.to_owned();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (headers, _) = read_http_request(&mut stream).await;
+                    if headers.starts_with("PUT ") {
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    } else if headers.starts_with("GET ") {
+                        stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nETag: \"confirmed\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata",
+                            )
+                            .await
+                            .unwrap();
+                        return true;
+                    }
+                }
+            });
+
+            let conn = prod_connection(endpoint, Duration::from_secs(5));
+            let res = conn.put("ambiguous", b"data".to_vec(), None).await.unwrap();
+            assert!(matches!(res, PutResult::Applied(ref e) if e == "\"confirmed\""));
+            assert!(server.await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_429_throttling_with_adaptive_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-amz-bucket-region: us-east-1\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut stream).await;
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let conn = prod_connection(endpoint, Duration::from_secs(5));
+        conn.check_bucket().await.unwrap();
+        server.await.unwrap();
     }
 }

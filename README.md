@@ -118,10 +118,15 @@ AWS S3 requires `s3:ListBucket` permission for this check; errors such as 403
 can indicate a missing bucket or insufficient access and are not always
 specific enough to distinguish the two.
 
-`--timeout-seconds` defaults to 120 seconds, including SDK retries (at most
-three attempts). It bounds the complete `s3 check` command and each individual
-S3 operation during a mount, not a whole file transfer. The reusable
-`storage::s3::Connection` shares an SDK HTTP connection pool across clones.
+`--timeout-seconds` defaults to 120 seconds, including adaptive SDK retries (at
+most three attempts). Non-PUT requests have a per-attempt timeout of half the
+operation timeout; GET body reads also have an idle timeout of that length.
+PUT requests can use the full operation timeout to upload a pack on a slow
+uplink, with all retries sharing that same total budget. The timeout bounds the
+complete `s3 check` command and each individual S3 operation (including GET body streaming) during a mount, not a
+whole file transfer. The reusable `storage::s3::Connection` uses
+`RequestChecksumCalculation::WhenRequired` for S3-compatible provider
+compatibility and shares an SDK HTTP connection pool across clones.
 
 ## Validation
 
