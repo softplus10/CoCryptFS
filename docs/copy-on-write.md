@@ -32,7 +32,7 @@ keys in Debug and zeroize on drop.
 
 Each clone receives a fresh inode ID and metadata key. It copies the referenced
 record capabilities and extents. Record encryption keys derive via HKDF label
-`CoCryptFS/v1/data-record`; metadata pages retain inode-key-derived keys. Record
+`SimultaFS/v1/data-record`; metadata pages retain inode-key-derived keys. Record
 AAD schema 2 binds the record data ID, filesystem ID, actual pack key, physical
 offset, suite, nonce and length, independently of inode identity/logical slices.
 

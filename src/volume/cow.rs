@@ -150,6 +150,7 @@ impl Volume {
         body.metadata.created = body.metadata.ctime;
         let loaded = Loaded {
             body,
+            object_extensions: vec![],
             key: Arc::new(SecretKey::generate()?),
             suite: source.suite,
             etag: String::new(),

@@ -66,13 +66,19 @@ fn file_index_pages_validate_bounds_order_types_and_canonical_frames() {
 #[test]
 fn file_index_summaries_reject_impossible_layouts_and_old_inode_v6() {
     let mut root = FileRoot {
-        size: 0,
-        allocated: 0,
+        size: 5,
+        allocated: 5,
         extents: None,
         versions: None,
         flags: [0; 6],
-        inline: vec![],
+        inline: b"hello".to_vec(),
     };
+    let debug = format!("{root:?}");
+    assert!(debug.contains("inline_len: 5"));
+    assert!(!debug.contains("104, 101"));
+    root.size = 0;
+    root.allocated = 0;
+    root.inline.clear();
     root.validate(1).unwrap();
     root.flags[0] = 2;
     assert!(root.validate(1).is_err());

@@ -3,7 +3,7 @@ use crate::{
     crypto::{self, SecretKey, encryption, kdf, naming, objects},
     format::{
         directory::{Directory, Entry},
-        header::{Algorithm, Header, NamingConfig},
+        header::{Algorithm, Extension, Header, NamingConfig},
         inode::{self, InodeBody, InodeContent, InodeObject},
     },
     storage::{
@@ -165,6 +165,7 @@ pub struct Volume {
 #[derive(Clone)]
 pub struct Loaded {
     pub body: InodeBody,
+    pub object_extensions: Vec<Extension>,
     pub key: Arc<SecretKey>,
     pub suite: Algorithm,
     pub etag: String,
@@ -277,7 +278,7 @@ impl Volume {
             .create_inode(root, inode::DIRECTORY, metadata)
             .await?;
         volume
-            .publish_snapshot_catalog(&crate::format::snapshot::Catalog::default(), None)
+            .publish_snapshot_catalog(&crate::format::snapshot::Catalog::default(), &[], None)
             .await?;
         match volume
             .store
@@ -376,6 +377,7 @@ impl Volume {
         let (key, body) = objects::open_inode(&self.master, &self.fs_id, &name, &id, &object)?;
         Ok(Loaded {
             body,
+            object_extensions: object.extensions,
             key: Arc::new(key),
             suite: object.protected.algorithm,
             etag: stored.etag,
@@ -402,13 +404,14 @@ impl Volume {
         expected: Option<&str>,
     ) -> Result<String> {
         let name = self.inode_name(&body.id)?;
-        let object = objects::seal_inode(
+        let object = objects::seal_inode_with_extensions(
             &self.master,
             &loaded.key,
             &self.fs_id,
             &name,
             &loaded.suite,
             body,
+            loaded.object_extensions.clone(),
         )?;
         match self.store.put(&name, object.encode()?, expected).await? {
             PutResult::Applied(etag) => Ok(etag),
@@ -450,6 +453,7 @@ impl Volume {
                 content: InodeContent::Inline(content),
                 extensions: vec![],
             },
+            object_extensions: vec![],
             key: Arc::new(SecretKey::generate()?),
             suite: self.suite.clone(),
             etag: String::new(),

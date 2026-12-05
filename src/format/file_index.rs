@@ -84,7 +84,7 @@ pub enum Page {
     Leaf(#[serde(deserialize_with = "codec::bounded::<_, _, FANOUT>")] Vec<Record>),
     Branch(#[serde(deserialize_with = "codec::bounded::<_, _, FANOUT>")] Vec<Child>),
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRoot {
     pub size: u64,
     pub allocated: u64,
@@ -97,6 +97,18 @@ pub struct FileRoot {
         serialize_with = "codec::serialize_bytes"
     )]
     pub inline: Vec<u8>,
+}
+impl std::fmt::Debug for FileRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileRoot")
+            .field("size", &self.size)
+            .field("allocated", &self.allocated)
+            .field("extents", &self.extents)
+            .field("versions", &self.versions)
+            .field("flags", &self.flags)
+            .field("inline_len", &self.inline.len())
+            .finish()
+    }
 }
 impl Child {
     pub fn validate(&self) -> Result<()> {

@@ -1,15 +1,15 @@
 //! Authenticated snapshot catalog. Tree inodes/pages use their existing formats.
 use super::{
-    codec,
-    common::object_aad,
-    header::{FormatError, MAX_SIZE, SealedRegion},
+    codec::{self, bounded},
+    common::{object_aad, validate_extensions},
+    header::{Extension, FormatError, MAX_EXTENSIONS, MAX_SIZE, SealedRegion},
     metadata::Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_SNAPSHOTS: usize = 1024;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 type Result<T> = std::result::Result<T, FormatError>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +20,8 @@ pub struct SnapshotInfo {
     pub root: [u8; 16],
     pub inodes: u64,
     pub logical_bytes: u64,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
+    pub extensions: Vec<Extension>,
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -35,8 +37,10 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
-    #[serde(deserialize_with = "codec::bounded::<_, _, MAX_SNAPSHOTS>")]
+    #[serde(deserialize_with = "bounded::<_, _, MAX_SNAPSHOTS>")]
     pub snapshots: Vec<SnapshotInfo>,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
+    pub extensions: Vec<Extension>,
 }
 impl Catalog {
     fn validate(&self) -> Result<()> {
@@ -56,9 +60,10 @@ impl Catalog {
             {
                 return Err(FormatError::Invalid("snapshot catalog entry"));
             }
+            validate_extensions(&s.extensions)?;
             previous = Some(s.name.as_str());
         }
-        Ok(())
+        validate_extensions(&self.extensions)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
@@ -71,28 +76,39 @@ impl Catalog {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogObject {
     pub protected: SealedRegion,
+    #[serde(deserialize_with = "bounded::<_, _, MAX_EXTENSIONS>")]
+    pub extensions: Vec<Extension>,
 }
 impl CatalogObject {
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    fn validate(&self) -> Result<()> {
         self.protected.validate()?;
+        validate_extensions(&self.extensions)
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
         codec::frame(b"SMTFSSCO", VERSION, MAX_SIZE, self)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let value: Self = codec::unframe(b"SMTFSSCO", VERSION, MAX_SIZE, bytes)?;
-        value.protected.validate()?;
+        value.validate()?;
         Ok(value)
     }
     pub fn aad(&self, fs: &[u8; 16], key: &str) -> Result<Vec<u8>> {
         self.protected.validate_descriptor()?;
+        validate_extensions(&self.extensions)?;
         object_aad(
             b"SimultaFS/snapshot-catalog\0",
             VERSION,
             fs,
             key,
-            &(&self.protected.algorithm, &self.protected.nonce),
+            &(
+                &self.protected.algorithm,
+                &self.protected.nonce,
+                &self.extensions,
+            ),
         )
     }
 }

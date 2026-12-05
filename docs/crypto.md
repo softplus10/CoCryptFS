@@ -46,11 +46,11 @@ inode key --HKDF--> file-index naming key
 
 HKDF-SHA256 is fixed by the format, not password-selectable. Salt is the
 16-byte filesystem ID. Info labels, without terminating NUL, are:
-`CoCryptFS/v1/header-config`, `CoCryptFS/v1/inode-wrapping`,
-`CoCryptFS/v1/inode-body`, `CoCryptFS/v1/data-chunk` (metadata pages),
-`CoCryptFS/v1/data-record` (file records), `CoCryptFS/v1/file-index-name`.
+`SimultaFS/v1/header-config`, `SimultaFS/v1/inode-wrapping`,
+`SimultaFS/v1/inode-body`, `SimultaFS/v1/data-chunk` (metadata pages),
+`SimultaFS/v1/data-record` (file records), `SimultaFS/v1/file-index-name`.
 The [snapshot catalog](offline-snapshots.md) uses the separate master-derived
-`CoCryptFS/v1/snapshot-catalog` key and authenticates its actual object location.
+`SimultaFS/v1/snapshot-catalog` key and authenticates its actual object location.
 Record keys live only in encrypted extent metadata, either in a flat inode or
 its encrypted index leaves. Each new record receives a fresh independent key/ID;
 clones copy capabilities for existing records without learning future keys.
@@ -66,8 +66,8 @@ implicitly wiped. Rust cannot guarantee removal of every compiler/register copy.
 
 Exact HMAC message inputs, concatenated as bytes:
 
-- inode: `b"CoCryptFS/inode-name/v1\0" || filesystem_id[16] || inode_id[16]`
-- metadata chunk: `b"CoCryptFS/chunk-name/v1\0" || filesystem_id[16] || allocation_id[16] || index:u64LE`
+- inode: `b"SimultaFS/inode-name/v1\0" || filesystem_id[16] || inode_id[16]`
+- metadata chunk: `b"SimultaFS/chunk-name/v1\0" || filesystem_id[16] || allocation_id[16] || index:u64LE`
 
 Output: full 32-byte digest rendered as 64 lowercase hex characters, without
 an inode/chunk type prefix. Inputs after the domain have fixed widths. The S3
@@ -112,4 +112,4 @@ File data in inode v11 uses [UUID packs](data-packs.md). Each record retains its
 independent data key and stores a fresh nonce in the record header. Record AAD
 binds the stable data ID and physical pack offset, excluding the inode ID.
 The record AAD schema is 2; file and metadata-page HKDF labels are distinct. Metadata pages retain
-the data-chunk v2 AAD; data records use a distinct `CoCryptFS/pack-record\0` domain.
+the data-chunk v2 AAD; data records use a distinct `SimultaFS/pack-record\0` domain.

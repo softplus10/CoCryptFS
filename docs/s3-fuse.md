@@ -194,7 +194,7 @@ operations after a client process crash.
 ## Directory payload v1
 
 A directory inode has kind=2 and Inline content containing a canonical framed
-Postcard `Directory { entries: Vec<Entry> }`. Magic `COCFSDIR`, version=1, standard
+Postcard `Directory { entries: Vec<Entry> }`. Magic `SMTFSDIR`, version=1, standard
 16-byte prefix. `Entry { name: String, id:[u8;16], kind:u8 }`. Names are UTF-8,
 1–255 bytes, exclude `/`, NUL, `.` and `..`; entries sort strictly by name.
 At most 1,024 entries and 64 KiB encoded fit inline. Larger directories promote
@@ -222,8 +222,9 @@ Link counts are not a reclamation authority after partial failures.
 Sparse holes create no data objects. Large files use the [extent/version trees](file-index.md);
 logical size is bounded by i64::MAX and each tree by 1,000,000 records.
 [Local budgets and s3 usage](resources-and-usage.md) bound managed resources and
-report current stored bytes without a shared write counter. Fixed-capacity statfs, rollback protection, encrypted
-local cache, key rotation UI or sharing service is included.
+report current stored bytes without a shared write counter. `statfs` reports a
+fixed virtual capacity; rollback protection, encrypted local cache, key rotation
+UI and sharing service are not included.
 
 ## Validation and benchmark
 

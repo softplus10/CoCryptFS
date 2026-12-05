@@ -25,7 +25,7 @@ its encrypted extent metadata, including file-index leaves for large files.
 No inode-level shared writer key exists. New records always receive new keys,
 including writes by a source or clone after their common records were copied.
 AAD binds the filesystem, object key, data ID, physical record offset, suite,
-nonce and full plaintext length under the `CoCryptFS/pack-record\0` domain, schema 2.
+nonce and full plaintext length under the `SimultaFS/pack-record\0` domain, schema 2.
 Logical clipping does not change the record or nonce; relocating/compacting a
 record requires re-encryption.
 Whole-file COW clones retain only their referenced immutable-record capabilities,
