@@ -3,7 +3,7 @@
 Requires a disposable S3 bucket, Linux FUSE, provider S3_* env and a password file.
 Creates a unique prefix and leaves it behind; file commits retire excluded chunks.
 """
-import argparse, concurrent.futures, errno, hashlib, json, os, pathlib, random, stat, subprocess, sys, threading, time, uuid
+import argparse, concurrent.futures, ctypes, errno, hashlib, json, os, pathlib, random, stat, subprocess, sys, threading, time, uuid
 
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--binary',default='target/release/simultafs')
@@ -316,6 +316,27 @@ try:
     except OSError as e:assert e.errno==errno.EINVAL,e
     else:raise AssertionError('directory cycle accepted')
     (mounts[1]/'empty-dir').rmdir()
+    # A directory handle opened before a move reports its current parent as `..`,
+    # even after the old parent is removed (READDIR and READDIRPLUS).
+    class Dirent(ctypes.Structure):
+        _fields_=[('ino',ctypes.c_ulong),('offset',ctypes.c_long),('length',ctypes.c_ushort),('kind',ctypes.c_ubyte),('name',ctypes.c_char*256)]
+    libc=ctypes.CDLL(None,use_errno=True)
+    libc.opendir.argtypes=[ctypes.c_char_p];libc.opendir.restype=ctypes.c_void_p
+    libc.readdir.argtypes=[ctypes.c_void_p];libc.readdir.restype=ctypes.POINTER(Dirent)
+    libc.rewinddir.argtypes=[ctypes.c_void_p];libc.closedir.argtypes=[ctypes.c_void_p]
+    (mounts[0]/'dotdot-a'/'sub').mkdir(parents=True);(mounts[0]/'dotdot-b').mkdir()
+    handle=libc.opendir(os.fsencode(mounts[0]/'dotdot-a'/'sub'));assert handle
+    def dotdot_ino():
+        libc.rewinddir(handle);ctypes.set_errno(0)
+        while entry:=libc.readdir(handle):
+            if entry.contents.name==b'..':return entry.contents.ino
+        raise AssertionError(f'missing .. entry (errno {ctypes.get_errno()})')
+    try:
+        assert dotdot_ino()==(mounts[0]/'dotdot-a').stat().st_ino
+        os.rename(mounts[0]/'dotdot-a'/'sub',mounts[0]/'dotdot-b'/'sub');(mounts[0]/'dotdot-a').rmdir()
+        assert dotdot_ino()==(mounts[0]/'dotdot-b').stat().st_ino
+    finally:libc.closedir(handle)
+    (mounts[0]/'dotdot-b'/'sub').rmdir();(mounts[0]/'dotdot-b').rmdir()
     # Sparse 16 GiB logical file stores only the explicitly written bytes.
     sparse=os.open(mounts[0]/'large-hole',os.O_CREAT|os.O_RDWR,0o600)
     os.ftruncate(sparse,1<<34);os.fsync(sparse)
@@ -370,7 +391,7 @@ try:
     common[common.index('--password-file')+1]=str(changed_password)
     mounts[2]=start(2)
     assert (mounts[2]/'indexed'/'renamed').read_bytes()==b'0'
-    record('correctness',{'passed':True,'checks':['cross-client','nested-directory','overwrite','truncate','sparse-gap','stale-writer-conflict','unlink','remount','partial-fsync-append','background-close-commit','disjoint-merge','append-first-CAS','snapshot-polling','shared-pack-snapshot-and-clean-open-refresh','numeric-metadata-permissions','rename-replace','hard-link','open-unlink-write','symlink','rmdir','directory-move-cycle','objectless-16GiB-hole','three-client-merge-12-rounds','namespace-contention-36-rounds','indexed-directory-1200','password-change-and-remount','shared-local-inode','shared-local-truncate','shared-local-fd-flags-and-offsets','clean-open-refresh','concurrent-local-opens','local-atomic-append','mmap-shared-msync-13-checks']})
+    record('correctness',{'passed':True,'checks':['cross-client','nested-directory','overwrite','truncate','sparse-gap','stale-writer-conflict','unlink','remount','partial-fsync-append','background-close-commit','disjoint-merge','append-first-CAS','snapshot-polling','shared-pack-snapshot-and-clean-open-refresh','numeric-metadata-permissions','rename-replace','hard-link','open-unlink-write','symlink','rmdir','directory-move-cycle','open-dir-handle-dotdot-after-move','objectless-16GiB-hole','three-client-merge-12-rounds','namespace-contention-36-rounds','indexed-directory-1200','password-change-and-remount','shared-local-inode','shared-local-truncate','shared-local-fd-flags-and-offsets','clean-open-refresh','concurrent-local-opens','local-atomic-append','mmap-shared-msync-13-checks']})
     if a.benchmark:
         # Same-directory metadata contention, with each writer on a different mount.
         def small_files(i):

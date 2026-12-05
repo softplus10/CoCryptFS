@@ -157,11 +157,17 @@ impl S3Filesystem {
         Ok(self.handles.lock().unwrap().insert_dir(DirCursor {
             id: node.id,
             ino,
-            parent: INodeNo(node.parent),
             offset: 0,
             after: None,
             _memory: memory,
         }))
+    }
+
+    /// Resolve `..` at READDIR time: a directory handle opened before a
+    /// rename must report the directory's current parent, not the one
+    /// observed at OPENDIR (which may since have been removed and forgotten).
+    pub(super) fn current_parent(&self, ino: INodeNo) -> Result<INodeNo, Error> {
+        Ok(INodeNo(self.node(ino)?.parent))
     }
 
     pub(super) fn dir_cursor(&self, fh: FileHandle) -> Result<DirCursor, Error> {

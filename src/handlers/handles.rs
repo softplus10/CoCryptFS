@@ -26,7 +26,6 @@ struct LocalFile {
 pub(super) struct DirCursor {
     pub id: [u8; 16],
     pub ino: INodeNo,
-    pub parent: INodeNo,
     pub offset: u64,
     pub after: Option<String>,
     pub _memory: Arc<Memory>,

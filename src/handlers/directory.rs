@@ -242,7 +242,7 @@ impl S3Filesystem {
                 let (ino, name) = if cursor.offset == 0 {
                     (cursor.ino, ".")
                 } else {
-                    (cursor.parent, "..")
+                    (self.current_parent(cursor.ino)?, "..")
                 };
                 if reply
                     .as_mut()
@@ -325,7 +325,7 @@ impl S3Filesystem {
                 let (ino, name) = if cursor.offset == 0 {
                     (cursor.ino, ".")
                 } else {
-                    (cursor.parent, "..")
+                    (self.current_parent(cursor.ino)?, "..")
                 };
                 let attr = self.getattr_inner(ino)?;
                 if reply.as_mut().unwrap().add(
