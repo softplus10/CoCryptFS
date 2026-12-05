@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_unmount_requires_explicit_access_for_other_users() {
+    fn auto_unmount_requires_explicit_access_policy() {
         let args = [
             "simultafs",
             "mount",
@@ -245,7 +245,22 @@ mod tests {
         let error = Cli::try_parse_from(args).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         assert!(error.to_string().contains("--allow-other"));
-        assert!(Cli::try_parse_from(args.into_iter().chain(["--allow-other"])).is_ok());
+        for access in ["--allow-other", "--allow-root"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([access])).is_ok());
+        }
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--allow-other", "--allow-root"])).is_err()
+        );
+        let mount = &args[..args.len() - 1];
+        assert!(
+            Cli::try_parse_from(mount.iter().copied().chain(["--shutdown-timeout", "1"])).is_ok()
+        );
+        for value in ["0", "86401"] {
+            assert!(
+                Cli::try_parse_from(mount.iter().copied().chain(["--shutdown-timeout", value]))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

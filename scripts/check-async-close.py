@@ -37,6 +37,7 @@ known = set()
 gates = {}
 denied = set()
 lock = threading.Lock()
+expect_disconnect = threading.Event()
 
 class Proxy(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -79,6 +80,9 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != 'HEAD':
                 self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            if not expect_disconnect.is_set():
+                raise
         finally:
             connection.close()
 
@@ -94,10 +98,10 @@ process = None
 log_path = work/'client.log'
 log = open(log_path, 'ab')
 
-def start():
+def start(*options):
     global process
     process = subprocess.Popen([binary, 'mount', str(mount), *common,
-                                '--cache-dir', str(cache)], stdout=log, stderr=log)
+                                '--cache-dir', str(cache), *options], stdout=log, stderr=log)
     wait(lambda: os.path.ismount(mount), 'mount did not start')
 
 def wait(predicate, message):
@@ -200,20 +204,26 @@ try:
 
     # A signal must wait for blocked writeback, including repeated signals
     # during the drain. Verify remote publication by starting a fresh mount.
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         name = 'signal-'+str(sig)
         fd, key = create(name)
         os.write(fd, b'signal-drained data')
         entered, release = gate(key)
         os.close(fd)
         assert entered.wait(timeout=10)
+        before_drain = log_path.read_text().count('mount shutdown: draining writeback')
+        before_report = log_path.read_text().count('mount shutdown still in progress: draining writeback')
         process.send_signal(sig)
         wait(lambda: not os.path.ismount(mount), 'signal did not unmount')
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             exited = pool.submit(process.wait, timeout=30)
             blocked(exited)
+            wait(lambda: log_path.read_text().count('mount shutdown: draining writeback') > before_drain,
+                 'writeback drain did not start')
             process.send_signal(signal.SIGTERM)
             process.send_signal(signal.SIGINT)
+            wait(lambda: log_path.read_text().count('mount shutdown still in progress: draining writeback') > before_report,
+                 'missing writeback wait diagnostic')
             blocked(exited)
             release.set()
             assert exited.result(timeout=10) == 0
@@ -240,7 +250,7 @@ try:
     os.fsync(fd)  # explicit retry after observing the previous error
     os.close(fd)
 
-    for sig in (None, signal.SIGINT, signal.SIGTERM):
+    for sig in (None, signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         fd, key = create('failed-unmount-'+str(sig))
         os.write(fd, b'cannot be acknowledged')
         with lock:
@@ -250,12 +260,31 @@ try:
         wait(lambda: log_path.read_text().count('background inode commit failed') > before,
              'final failure not latched')
         stop(expect_error=True, sig=sig)
-        if sig != signal.SIGTERM:
+        if sig != signal.SIGHUP:
             start()
     assert 'mount shutdown has uncommitted data' in log_path.read_text()
+
+    # The deadline must cover blocked spawn_blocking commits and runtime cleanup,
+    # for both signal shutdown and an external unmount.
+    for sig in (signal.SIGTERM, None):
+        start('--shutdown-timeout', '1')
+        fd, key = create('deadline-'+str(sig))
+        os.write(fd, b'deadline may discard this generation')
+        entered, release = gate(key)
+        os.close(fd)
+        assert entered.wait(timeout=10)
+        before = log_path.read_text().count('mount shutdown deadline exceeded')
+        started = time.monotonic()
+        try:
+            expect_disconnect.set()  # Forced exit closes in-flight HTTP streams.
+            stop(expect_error=True, sig=sig)
+            assert time.monotonic()-started < 4, 'deadline did not bound process shutdown'
+            assert log_path.read_text().count('mount shutdown deadline exceeded') > before
+        finally:
+            release.set()
     print('Async close checks passed: last-close ownership, cross-file progress, fsync barrier, '
-          'unmount/signal drain, repeated signals, remount persistence, deferred errors, '
-          'explicit retry, failed signal shutdown', flush=True)
+          'unmount/INT/TERM/HUP drain, repeated signals, remount persistence, deferred errors, '
+          'explicit retry, failed signal shutdown, whole-process deadline', flush=True)
 finally:
     with lock:
         for _, release in gates.values():

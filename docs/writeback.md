@@ -178,17 +178,39 @@ forward `syncfs(2)` to the filesystem; do not use a successful shell `sync` as a
 substitute for explicit file fsync or waiting for mount-process shutdown. The
 syncfs callback handles connections that do forward that operation.
 
-SIGINT (Ctrl-C) and SIGTERM request an unmount and wait for the same drain and
-exit-status check. Repeated signals do not interrupt draining. Open handles or
-mappings can keep the FUSE connection alive after a lazy unmount; close them to
-let shutdown finish. A service manager must allow enough stop time for S3 commits
-before escalating to SIGKILL.
+SIGINT (Ctrl-C), SIGTERM and SIGHUP request a lazy unmount and wait for the
+same drain and exit-status check. Repeated signals report the current phase:
+waiting for the FUSE connection, draining writeback, or stopping the runtime.
+Open files, directories (including shell working directories) and mappings can
+keep the FUSE connection alive after detachment; close them to let shutdown finish.
+An unmount request failure is logged and another termination signal retries it.
+Retries use fusermount because fuser 0.19 consumes its unmount handle even on
+failure. The original Linux mount ID is checked before requesting unmount; a
+missing, unknown, ambiguous or replaced mount is never blindly retried. An
+already-detached path is left alone. Successful session completion supersedes an
+earlier request error, and the final writeback result is always inspected.
 
-`mount --auto-unmount --allow-other` additionally asks fusermount to clean up the
-mountpoint if the process dies. It requires fusermount support and permission for
-`allow_other` in the host FUSE configuration. It does not drain writeback after a
-crash. This is opt-in because fuser rejects AutoUnmount with the default
-owner-only ACL; enabling cleanup must not silently expand access to other users.
+There is no forced-exit deadline by default. `--shutdown-timeout SECONDS`
+(1–86400) opts into a process-wide deadline. It starts on the first termination
+signal or writeback shutdown, or when the mount monitor observes an external
+unmount (polled once per second). It includes FUSE connection wait, writeback,
+and runtime cleanup; repeated signals and phase changes do not reset it.
+On expiry, the process logs its phase and exits nonzero **without further cleanup**.
+This can discard uncommitted data and can leave a disconnected mount if unmount
+failed. It is an explicit alternative to waiting indefinitely, not a durability
+guarantee. The deadline is enforced by a separate thread because cancelling an
+async drain does not stop already-running blocking commits or prevent Drop from
+waiting again. For systemd, choose a value comfortably below `TimeoutStopSec`;
+allow for the external-unmount observation interval and scheduler delays.
+
+`mount --auto-unmount --allow-root` additionally asks fusermount to clean up the
+mountpoint if the process dies. `--allow-other` is an alternative, mutually
+exclusive access policy. Both require fusermount support and, for non-root
+mounts, permission for `allow_other` in the host FUSE configuration: Linux exposes
+both policies as `allow_other`, and fuser enforces the root-and-owner restriction
+inside the daemon. Kernel uid/gid/mode checks remain enabled. The default remains
+owner-only; AutoUnmount cannot be combined with that fuser ACL. It cleans up the
+mountpoint after a crash but cannot drain writeback or recover uncommitted data.
 
 A crash, SIGKILL, or mount shutdown with failed commits can
 lose uncommitted data. There is no local recovery journal. In particular an
@@ -204,9 +226,15 @@ cross-inode progress, closed-session ownership, retained failures and explicit
 retry, bounded resources, and reclaiming clean bookkeeping.
 `scripts/check-async-close.py` additionally gates real S3 requests beneath actual
 FUSE mounts: close and dirty-file timestamp updates return while PUT is blocked;
-fsync and O_SYNC/O_DSYNC wait; normal unmount, SIGINT and SIGTERM drain;
+fsync and O_SYNC/O_DSYNC wait; normal unmount, SIGINT, SIGTERM and SIGHUP drain;
 repeated signals cannot interrupt draining; remount verifies signal-drained data;
-failed shutdown is nonzero for both external unmount and signals.
+failed shutdown is nonzero for both external unmount and signals; an optional
+process deadline bounds blocked commits. `scripts/check-mount-shutdown.py`
+checks open-directory waits, deadline expiry, unmount failure/retry and races,
+replacement-mount protection, and (in its root-only mode) AutoUnmount after
+SIGKILL with both access policies. The ordinary CI job runs these FUSE checks;
+the S3 integration workflow runs the gated writeback script on pull requests
+and manual dispatches.
 The release build also passed a 1 GiB plus 171-small-file close-only workload,
 normal shutdown and complete remount/hash verification on local MinIO. Those
 results include shutdown drain; close timing alone is not a durability measurement.

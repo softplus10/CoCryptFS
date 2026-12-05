@@ -1,5 +1,6 @@
 mod cmd;
 mod handlers;
+mod shutdown;
 
 use simultafs::storage::s3::ConnectionError;
 

@@ -31,6 +31,7 @@ pub struct S3Filesystem {
     pub(super) capacity_bytes: u64,
     poller: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
+    shutdown: Arc<crate::shutdown::Shutdown>,
 }
 
 impl S3Filesystem {
@@ -39,6 +40,7 @@ impl S3Filesystem {
         runtime: tokio::runtime::Runtime,
         cache: PathBuf,
         poll_interval: Duration,
+        shutdown: Arc<crate::shutdown::Shutdown>,
     ) -> Self {
         let root_id = volume.root;
         let inode_cache = Arc::new(InodeCache::new(volume.clone()));
@@ -69,6 +71,7 @@ impl S3Filesystem {
             writeback,
             poller,
             writer,
+            shutdown,
         }
     }
 
@@ -403,6 +406,7 @@ impl S3Filesystem {
     }
 
     pub(super) fn shutdown(&self) {
+        self.shutdown.begin(crate::shutdown::Phase::Writeback);
         self.poller.abort();
         if let Err(error) = self.runtime.block_on(self.writeback.shutdown()) {
             log::error!("mount shutdown has uncommitted data: {error}");
@@ -505,6 +509,7 @@ impl Drop for S3Filesystem {
     fn drop(&mut self) {
         self.shutdown();
         self.writer.abort();
+        self.shutdown.begin(crate::shutdown::Phase::Runtime);
     }
 }
 

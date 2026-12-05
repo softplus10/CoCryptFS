@@ -171,9 +171,12 @@ Close queues background publication and returns without waiting for S3. The queu
 retains closed dirty sessions and failures. Explicit fsync waits for publication;
 normal unmount drains queued work and reports failures in the mount-process exit
 status. See the writeback contract for the Linux FUSE unmount/syncfs limitations.
-SIGINT and SIGTERM use the same orderly unmount and drain path. Optional
-`--auto-unmount` adds crash cleanup via fusermount and requires `--allow-other`;
-the default owner-only access policy is preserved unless explicitly changed.
+SIGINT, SIGTERM and SIGHUP use the same orderly unmount and drain path. Optional
+`--auto-unmount` adds crash cleanup via fusermount and requires `--allow-root` or
+`--allow-other`; the default remains owner-only. `--shutdown-timeout SECONDS`
+optionally bounds the whole shutdown, including open-handle waits, and forces a
+nonzero exit on expiry. It may discard uncommitted data; the default waits without
+a forced-exit deadline. See the writeback contract for service-manager timing.
 
 See the [writeback contract](writeback.md) for precise acceptance, publication,
 backpressure, error and close semantics. Chunk sizing is a writer policy, not free
@@ -212,6 +215,7 @@ Numeric uid/gid, mode, basic timestamps, chmod/chown and utimes are supported.
 See [concurrency and metadata](concurrency-and-metadata.md) for the exact merge,
 append, polling and DAC rules. `--inode-poll-seconds` defaults to five seconds;
 `--allow-other` explicitly enables other local users while retaining kernel checks.
+`--allow-root` permits only root and the mount owner and conflicts with `--allow-other`.
 Rename, rmdir, hard links and symlinks are supported as described in
 [directory leases](directory-leases.md). ACLs, xattrs, application locks and
 fallocate are unsupported. No cross-directory atomic transaction is promised.
