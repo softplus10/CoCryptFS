@@ -82,7 +82,7 @@ pub(super) struct KeyArgs {
 }
 
 /// Ensure a local plaintext staging directory exists as a non-symlink directory
-/// owned by the current effective user with exact 0o700 permissions.
+/// owned by the current effective user with no group/other permissions.
 /// Never modifies permissions of an existing directory.
 pub(super) fn prepare_private_cache_dir(path: &Path) -> Result<PathBuf, ConnectionError> {
     if let Err(error) = std::fs::symlink_metadata(path) {
@@ -100,10 +100,12 @@ pub(super) fn prepare_private_cache_dir(path: &Path) -> Result<PathBuf, Connecti
         if meta.uid() != euid {
             return Err("cache directory must be owned by the current user".into());
         }
+        // Only group/other access matters; setgid (inherited from a setgid
+        // parent on Linux) and sticky bits do not expose the contents.
         let mode = meta.mode() & 0o7777;
-        if mode != 0o700 {
+        if mode & 0o077 != 0 {
             return Err(format!(
-                "cache directory must have mode 0700 (found {mode:04o}); pass a dedicated private directory"
+                "cache directory must not be accessible by group or others (found {mode:04o}); run `chmod 700` on it or pass a dedicated private directory"
             )
             .into());
         }
@@ -152,13 +154,24 @@ mod tests {
             0o755
         );
 
-        // Existing directory with special bits (e.g. sticky bit) is rejected unchanged.
-        std::fs::set_permissions(&prepared, Permissions::from_mode(0o1700)).unwrap();
+        // Group-only access is also rejected unchanged.
+        std::fs::set_permissions(&prepared, Permissions::from_mode(0o750)).unwrap();
         assert!(prepare_private_cache_dir(&prepared).is_err());
         assert_eq!(
             std::fs::symlink_metadata(&prepared).unwrap().mode() & 0o7777,
-            0o1700
+            0o750
         );
+
+        // Setgid (inherited under a setgid parent) and sticky bits grant no
+        // group/other access, so they are accepted and left unchanged.
+        for special in [0o2700, 0o1700] {
+            std::fs::set_permissions(&prepared, Permissions::from_mode(special)).unwrap();
+            assert_eq!(prepare_private_cache_dir(&prepared).unwrap(), prepared);
+            assert_eq!(
+                std::fs::symlink_metadata(&prepared).unwrap().mode() & 0o7777,
+                special
+            );
+        }
 
         // Regular file is rejected.
         let file = base.join("regular");

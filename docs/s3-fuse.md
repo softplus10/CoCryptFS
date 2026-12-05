@@ -46,13 +46,20 @@ file options; redirected stdin is not used for password input.
 # For unattended use, prepare a private password file outside the repository.
 cargo build --release --locked
 target/release/simultafs format --password-file /private/password --prefix test/
-mkdir -p /tmp/simultafs-mount /private/simultafs-cache
+mkdir -p /tmp/simultafs-mount
+mkdir -p -m 700 /private/simultafs-cache
 target/release/simultafs mount /tmp/simultafs-mount \
   --password-file /private/password --prefix test/ \
   --cache-dir /private/simultafs-cache
 # In another terminal: write files, fsync, read them, then unmount.
 fusermount3 -u /tmp/simultafs-mount
 ```
+
+`--cache-dir` holds plaintext staging data, so it must be a real directory (not
+a symlink) owned by the current user with no group or other permissions. A
+missing directory is created with mode `0700`; an existing one is never
+`chmod`ed. A cache directory created by an earlier release (typically `0755`)
+is rejected until you run `chmod 700` on it.
 
 `format` refuses an existing header and never overwrites a volume. The optional
 `--create-bucket` flag explicitly creates a bucket for test/development setup;
