@@ -4,6 +4,7 @@ mod args;
 mod change_key;
 mod clone;
 mod format;
+mod fsck;
 mod gc;
 mod header_backup;
 mod header_restore;
@@ -52,6 +53,8 @@ enum Command {
     HeaderBackup(header_backup::Args),
     /// Restore a header while all clients are stopped.
     HeaderRestore(header_restore::Args),
+    /// Check namespace consistency; repairs require all clients to be stopped.
+    Fsck(fsck::Args),
     /// Inspect unreachable objects; deletion requires all clients to be stopped.
     Gc(gc::Args),
     /// Mount an encrypted S3 volume with experimental writable FUSE support.
@@ -75,6 +78,7 @@ pub(crate) fn run() -> Result<(), ConnectionError> {
         Command::Inspect(args) => inspect::run(args),
         Command::HeaderBackup(args) => header_backup::run(args),
         Command::HeaderRestore(args) => header_restore::run(args),
+        Command::Fsck(args) => fsck::run(args),
         Command::Gc(args) => gc::run(args),
         Command::Mount(args) => mount::run(args),
         Command::S3 { command } => s3::run(command),
@@ -281,6 +285,30 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Command::Gc(_)));
+    }
+
+    #[test]
+    fn fsck_repair_requires_explicit_offline_mode() {
+        let cli = Cli::try_parse_from(["simultafs", "fsck", "--bucket", "test-bucket"]).unwrap();
+        assert!(matches!(cli.command, Command::Fsck(_)));
+
+        let error =
+            Cli::try_parse_from(["simultafs", "fsck", "--bucket", "test-bucket", "--repair"])
+                .err()
+                .expect("fsck --repair requires --offline");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--offline"));
+
+        let cli = Cli::try_parse_from([
+            "simultafs",
+            "fsck",
+            "--bucket",
+            "test-bucket",
+            "--repair",
+            "--offline",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Fsck(_)));
     }
     #[test]
     fn capacity_is_display_only_and_delta_usage_is_unavailable() {
