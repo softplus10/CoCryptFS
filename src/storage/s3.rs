@@ -501,7 +501,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     fn prod_connection(endpoint: String, timeout: Duration) -> Connection {
-        Connection::with_credentials(
+        let partition = aws_sdk_s3::config::retry::RetryPartition::custom(endpoint.clone()).build();
+        let mut connection = Connection::with_credentials(
             ConnectionConfig {
                 bucket: "test".into(),
                 region: "us-east-1".into(),
@@ -511,7 +512,18 @@ mod tests {
             },
             Credentials::new("test", "test", None, None, "unit test"),
         )
-        .unwrap()
+        .unwrap();
+        // Each loopback server is an independent workload. Do not let a 429 in
+        // one test rate-limit another test's initial request before it is sent.
+        connection.client = Client::from_conf(
+            connection
+                .client
+                .config()
+                .to_builder()
+                .retry_partition(partition)
+                .build(),
+        );
+        connection
     }
 
     async fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
@@ -647,7 +659,10 @@ mod tests {
         .await
         .expect("PUT must remain bounded by its total timeout");
         assert!(result.is_err());
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("mock PUT/readback server must finish")
+            .unwrap();
     }
 
     #[tokio::test]
