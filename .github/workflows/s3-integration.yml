@@ -1,11 +1,13 @@
 name: S3 and FUSE integration
 on:
   workflow_dispatch:
+  pull_request:
 permissions:
   contents: read
 jobs:
   minio:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       S3_ACCESS_KEY_ID: simultafs-integration
       S3_SECRET_ACCESS_KEY: disposable-loopback-test-only
@@ -46,3 +48,13 @@ jobs:
         run: |
           sudo modprobe fuse
           python3 scripts/bench-s3-fuse.py --binary target/debug/simultafs --password-file "$RUNNER_TEMP/password" --work-dir "$RUNNER_TEMP/fuse-test" --output "$RUNNER_TEMP/result.json"
+      - name: Gated writeback and signal shutdown
+        run: python3 scripts/check-async-close.py --binary target/debug/simultafs --password-file "$RUNNER_TEMP/password" --work-dir "$RUNNER_TEMP/async-close"
+      - name: Upload integration logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3-fuse-logs
+          path: |
+            ${{ runner.temp }}/minio.log
+            ${{ runner.temp }}/async-close/client.log

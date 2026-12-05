@@ -9,6 +9,11 @@ use crate::handlers;
 #[derive(ClapArgs)]
 pub(super) struct Args {
     mountpoint: PathBuf,
+    #[command(flatten)]
+    access: super::mount_session::Access,
+    /// Force exit after this many shutdown seconds.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    shutdown_timeout: Option<u64>,
 }
 
 pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
@@ -31,14 +36,16 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
+    args.access.apply(&mut config);
     log::info!(
         "mounting development filesystem at {}",
         mountpoint.display()
     );
-    fuser::mount(
+    super::mount_session::mount(
         handlers::development::DevFilesystem::new(metadata.uid(), metadata.gid()),
-        mountpoint,
+        &mountpoint,
         &config,
+        &crate::shutdown::Shutdown::new(args.shutdown_timeout.map(std::time::Duration::from_secs)),
     )?;
     Ok(())
 }

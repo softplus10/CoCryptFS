@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Args as ClapArgs;
 use fuser::{Config, MountOption};
@@ -29,9 +29,11 @@ pub(super) struct Args {
     /// Poll metadata for open snapshots without changing their content.
     #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u64).range(1..))]
     inode_poll_seconds: u64,
-    /// Permit other local users; kernel uid/gid/mode checks remain enabled.
-    #[arg(long)]
-    allow_other: bool,
+    #[command(flatten)]
+    access: super::mount_session::Access,
+    /// Force exit after this many shutdown seconds; may discard uncommitted data.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    shutdown_timeout: Option<u64>,
     #[arg(long, default_value_t = 512)]
     memory_mib: u64,
     #[arg(long, default_value_t = 4096)]
@@ -51,7 +53,8 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         cache_dir,
         threads,
         inode_poll_seconds,
-        allow_other,
+        access,
+        shutdown_timeout,
         memory_mib,
         spool_mib,
         s3_requests,
@@ -95,11 +98,15 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                 .checked_mul(1024 * 1024)
                 .ok_or("spool limit overflow")?,
         })?;
+    let shutdown = Arc::new(crate::shutdown::Shutdown::new(
+        shutdown_timeout.map(Duration::from_secs),
+    ));
     let mut filesystem = handlers::S3Filesystem::new(
         volume,
         runtime,
         cache,
         Duration::from_secs(inode_poll_seconds),
+        shutdown.clone(),
     );
     if let Some(bytes) = capacity_bytes {
         filesystem.set_capacity_bytes(bytes);
@@ -107,9 +114,6 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     filesystem.set_node_limit(max_cached_inodes)?;
     let mut config = Config::default();
     config.n_threads = Some(threads);
-    if allow_other {
-        config.acl = fuser::SessionACL::All;
-    }
     config.mount_options = vec![
         MountOption::FSName("simultafs-s3".into()),
         MountOption::Subtype("simultafs".into()),
@@ -119,8 +123,15 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
+    access.apply(&mut config);
     let writeback = filesystem.writeback_status();
-    fuser::mount(filesystem, mountpoint, &config)?;
-    writeback.shutdown_result()?;
+    let session_result = super::mount_session::mount(filesystem, &mountpoint, &config, &shutdown);
+    let writeback_result = writeback.shutdown_result();
+    // Inspect both outcomes; a session error must not hide the storage error.
+    if let Err(error) = &session_result {
+        log::error!("FUSE session failed: {error}");
+    }
+    writeback_result?;
+    session_result?;
     Ok(())
 }

@@ -9,6 +9,7 @@ mod header_backup;
 mod header_restore;
 mod inspect;
 mod mount;
+mod mount_session;
 mod mount_test;
 mod password_input;
 mod remove_key;
@@ -227,6 +228,39 @@ mod tests {
     fn mount_test_selects_the_development_filesystem_without_s3_arguments() {
         let cli = Cli::try_parse_from(["simultafs", "mount_test", "/mnt"]).unwrap();
         assert!(matches!(cli.command, Command::MountTest(_)));
+    }
+
+    #[test]
+    fn auto_unmount_requires_explicit_access_policy() {
+        let args = [
+            "simultafs",
+            "mount",
+            "/mnt",
+            "--bucket",
+            "b",
+            "--cache-dir",
+            "/cache",
+            "--auto-unmount",
+        ];
+        let error = Cli::try_parse_from(args).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--allow-other"));
+        for access in ["--allow-other", "--allow-root"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([access])).is_ok());
+        }
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--allow-other", "--allow-root"])).is_err()
+        );
+        let mount = &args[..args.len() - 1];
+        assert!(
+            Cli::try_parse_from(mount.iter().copied().chain(["--shutdown-timeout", "1"])).is_ok()
+        );
+        for value in ["0", "86401"] {
+            assert!(
+                Cli::try_parse_from(mount.iter().copied().chain(["--shutdown-timeout", value]))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
