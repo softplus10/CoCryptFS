@@ -288,10 +288,11 @@ async fn fsck_repairs_drifted_nlinks_stale_leases_and_missing_entries_preserving
 }
 
 #[tokio::test]
-async fn fsck_reports_missing_data_pack_as_unrepairable_without_aborting_scan() {
+async fn fsck_reports_missing_data_pack_without_blocking_nlink_repair() {
     let server = Server::new();
     let v = make_volume(&server).await;
     let file = v.create(v.root, "data.bin", FILE).await.unwrap();
+    let file_id = file.body.id;
     let mut f = v.file(file, &server.cache).unwrap();
     f.write(0, &vec![7u8; 200_000]).await.unwrap();
     f.commit().await.unwrap();
@@ -313,4 +314,182 @@ async fn fsck_reports_missing_data_pack_as_unrepairable_without_aborting_scan() 
     assert_eq!(report.unrepairable_issues.len(), 1);
     assert!(report.unrepairable_issues[0].contains(&pack_key));
     assert!(!report.is_clean());
+
+    // A data error does not hide namespace links. Repair metadata without
+    // dropping the file's content or silently truncating its size.
+    let loaded = v.load(file_id).await.unwrap();
+    let mut body = loaded.body.clone();
+    body.nlink = 99;
+    body.generation += 1;
+    v.publish(&loaded, &body, Some(&loaded.etag)).await.unwrap();
+    let repaired = v
+        .fsck(FsckOptions {
+            offline: true,
+            repair: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(repaired.unrepairable_issues.len(), 1);
+    assert_eq!(repaired.repaired_inodes, 1);
+    let after = v.load(file_id).await.unwrap();
+    assert_eq!(after.body.nlink, 1);
+    assert_eq!(after.body.size().unwrap(), 200_000);
+    assert!(matches!(after.body.content, inode::InodeContent::Chunks(_)));
+}
+
+#[tokio::test]
+async fn unreadable_inode_preserves_parent_nlink() {
+    let server = Server::new();
+    let v = make_volume(&server).await;
+    let sub = v.create(v.root, "sub", DIRECTORY).await.unwrap();
+    let key = v.inode_name(&sub.body.id).unwrap();
+    server
+        .state
+        .objects
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .unwrap()
+        .0[0] ^= 1;
+    assert_eq!(v.load(v.root).await.unwrap().body.nlink, 3);
+    let report = v
+        .fsck(FsckOptions {
+            offline: true,
+            repair: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!report.unrepairable_issues.is_empty());
+    assert_eq!(report.nlink_mismatches, 0);
+    assert_eq!(report.repaired_directories, 0);
+    assert_eq!(v.load(v.root).await.unwrap().body.nlink, 3);
+}
+
+#[tokio::test]
+async fn kind_mismatches_preserve_files_and_subtrees_through_gc() {
+    // Exercise both directions, including a mismatched directory whose payload
+    // must still be traversed to keep its descendants and their link counts.
+    for actual_kind in [FILE, DIRECTORY] {
+        let server = Server::new();
+        let v = make_volume(&server).await;
+        let target = v.create(v.root, "keep", actual_kind).await.unwrap();
+        let file = if actual_kind == DIRECTORY {
+            v.create(target.body.id, "child", FILE).await.unwrap()
+        } else {
+            target.clone()
+        };
+        let file_id = file.body.id;
+        let data = vec![7u8; 200_000];
+        let mut f = v.file(file, &server.cache).unwrap();
+        f.write(0, &data).await.unwrap();
+        f.commit().await.unwrap();
+        drop(f);
+        let mut root = v.load(v.root).await.unwrap();
+        let mut dir = v.directory(&root).await.unwrap();
+        dir.entries[0].kind = if actual_kind == FILE { DIRECTORY } else { FILE };
+        root.body.content = v.build_directory(&root, &dir).await.unwrap();
+        root.body.generation += 1;
+        v.publish(&root, &root.body, Some(&root.etag))
+            .await
+            .unwrap();
+        let before = server.state.objects.lock().unwrap().clone();
+        let check = v.fsck(FsckOptions::default()).await.unwrap();
+        assert_eq!(check.kind_mismatch_entries, 1);
+        assert_eq!(*server.state.objects.lock().unwrap(), before);
+        let report = v
+            .fsck(FsckOptions {
+                offline: true,
+                repair: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.kind_mismatch_entries, 1);
+        assert_eq!(report.repaired_directories, 1);
+        let entry = v.lookup(v.root, "keep").await.unwrap().unwrap();
+        assert_eq!(entry.id, target.body.id);
+        assert_eq!(entry.kind, actual_kind);
+        assert!(v.fsck(FsckOptions::default()).await.unwrap().is_clean());
+        v.collect_garbage(GcOptions {
+            delete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut f = v
+            .file(v.load(file_id).await.unwrap(), &server.cache)
+            .unwrap();
+        assert_eq!(f.read(0, data.len()).await.unwrap(), data);
+    }
+}
+
+#[tokio::test]
+async fn online_check_ignores_active_leases_but_reports_expired_leases() {
+    let server = Server::new();
+    let v = make_volume(&server).await;
+    let sub = v.create(v.root, "sub", DIRECTORY).await.unwrap();
+    // Cover both the root and child-directory lease paths.
+    let _root_lease = v.acquire_directory_lease(v.root).await.unwrap();
+    let _sub_lease = v.acquire_directory_lease(sub.body.id).await.unwrap();
+    let before = server.state.objects.lock().unwrap().clone();
+    assert!(v.fsck(FsckOptions::default()).await.unwrap().is_clean());
+    let offline = v
+        .fsck(FsckOptions {
+            offline: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(offline.stale_leases, 2);
+    assert_eq!(*server.state.objects.lock().unwrap(), before);
+    for id in [v.root, sub.body.id] {
+        let loaded = v.load(id).await.unwrap();
+        let mut body = loaded.body.clone();
+        body.lease.as_mut().unwrap().expires_at = crate::format::metadata::Timestamp::default();
+        body.generation += 1;
+        v.publish_raw(&loaded, &body, Some(&loaded.etag))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        v.fsck(FsckOptions::default()).await.unwrap().stale_leases,
+        2
+    );
+}
+
+#[tokio::test]
+async fn unreadable_directory_preserves_directory_and_file_nlinks() {
+    let server = Server::new();
+    let v = make_volume(&server).await;
+    let sub = v.create(v.root, "sub", DIRECTORY).await.unwrap();
+    let file = v.create(v.root, "keep", FILE).await.unwrap();
+    v.link(file.body.id, sub.body.id, "alias").await.unwrap();
+    v.create(sub.body.id, "nested", DIRECTORY).await.unwrap();
+    let mut broken = v.load(sub.body.id).await.unwrap();
+    broken.body.content = inode::InodeContent::Inline(vec![0]);
+    broken.body.generation += 1;
+    v.publish(&broken, &broken.body, Some(&broken.etag))
+        .await
+        .unwrap();
+    assert_eq!(v.load(file.body.id).await.unwrap().body.nlink, 2);
+    assert_eq!(v.load(sub.body.id).await.unwrap().body.nlink, 3);
+    // Independently safe lease repair still writes metadata in this run.
+    let _lease = v.acquire_directory_lease(v.root).await.unwrap();
+    let report = v
+        .fsck(FsckOptions {
+            offline: true,
+            repair: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!report.unrepairable_issues.is_empty());
+    assert_eq!(report.nlink_mismatches, 0);
+    assert_eq!(report.repaired_inodes, 0);
+    assert_eq!(report.repaired_directories, 1);
+    assert!(v.load(v.root).await.unwrap().body.lease.is_none());
+    assert_eq!(v.load(file.body.id).await.unwrap().body.nlink, 2);
+    assert_eq!(v.load(sub.body.id).await.unwrap().body.nlink, 3);
 }

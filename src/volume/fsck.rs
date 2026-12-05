@@ -14,7 +14,10 @@ use crate::{
         inode::{self, InodeContent},
     },
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::SystemTime,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FsckOptions {
@@ -182,10 +185,18 @@ impl Volume {
         {
             return Err(Error::Conflict);
         }
-        if root_loaded.body.lease.is_some() {
+        let now = SystemTime::now();
+        let has_stale_lease = |loaded: &Loaded| -> Result<bool> {
+            match &loaded.body.lease {
+                Some(lease) => Ok(options.offline || super::lease::can_take_over(lease, now)?),
+                None => Ok(false),
+            }
+        };
+        if has_stale_lease(&root_loaded)? {
             report.stale_leases += 1;
         }
 
+        let mut traversal_complete = true;
         let mut visited_dirs = BTreeSet::from([self.root]);
         let mut queue = VecDeque::from([self.root]);
         let mut dir_inodes: BTreeMap<[u8; 16], Loaded> = BTreeMap::from([(self.root, root_loaded)]);
@@ -199,6 +210,7 @@ impl Volume {
             let (directory, pages) = match self.directory_pages(dir_loaded).await {
                 Ok(result) => result,
                 Err(error) => {
+                    traversal_complete = false;
                     report.unrepairable_issues.push(format!(
                         "directory {}: failed to read directory payload: {error}",
                         uuid::Uuid::from_bytes(dir_id)
@@ -208,6 +220,7 @@ impl Volume {
             };
             for page in pages {
                 if !inventory.contains_key(&page) {
+                    traversal_complete = false;
                     report.unrepairable_issues.push(format!(
                         "directory {}: missing directory page {page}",
                         uuid::Uuid::from_bytes(dir_id)
@@ -218,8 +231,9 @@ impl Volume {
             let original_len = directory.entries.len();
             let mut surviving = Vec::with_capacity(original_len);
             let mut subdir_count = 0u32;
+            let mut kind_changed = false;
 
-            for entry in directory.entries {
+            for mut entry in directory.entries {
                 let child_name = self.inode_name(&entry.id)?;
                 let Some(listed) = inventory.get(&child_name) else {
                     report.missing_entries += 1;
@@ -243,6 +257,7 @@ impl Volume {
                             continue;
                         }
                         Err(error) => {
+                            traversal_complete = false;
                             report.unrepairable_issues.push(format!(
                                 "entry {:?} ({}): failed to load inode: {error}",
                                 entry.name,
@@ -266,7 +281,8 @@ impl Volume {
 
                 if child_ref.body.kind != entry.kind {
                     report.kind_mismatch_entries += 1;
-                    continue;
+                    entry.kind = child_ref.body.kind;
+                    kind_changed = true;
                 }
 
                 match child_ref.body.kind {
@@ -280,7 +296,7 @@ impl Volume {
                             continue;
                         }
                         if let Some(child) = loaded_child {
-                            if child.body.lease.is_some() {
+                            if has_stale_lease(&child)? {
                                 report.stale_leases += 1;
                             }
                             dir_inodes.insert(entry.id, child);
@@ -312,7 +328,7 @@ impl Volume {
             }
 
             child_subdirs.insert(dir_id, subdir_count);
-            if surviving.len() != original_len {
+            if kind_changed || surviving.len() != original_len {
                 dir_repairs.insert(dir_id, Directory { entries: surviving });
             }
         }
@@ -320,22 +336,26 @@ impl Volume {
         report.checked_inodes = dir_inodes.len() + non_dir_inodes.len();
 
         let mut dir_nlink_fixes = BTreeMap::new();
-        for (&dir_id, loaded) in &dir_inodes {
-            let expected = 2u32
-                .checked_add(child_subdirs.get(&dir_id).copied().unwrap_or(0))
-                .ok_or(Error::TooLarge)?;
-            if loaded.body.nlink != expected {
-                report.nlink_mismatches += 1;
-                dir_nlink_fixes.insert(dir_id, expected);
-            }
-        }
-
         let mut non_dir_nlink_fixes = BTreeMap::new();
-        for (&id, loaded) in &non_dir_inodes {
-            let expected = incoming_links.get(&id).copied().unwrap_or(0);
-            if loaded.body.nlink != expected {
-                report.nlink_mismatches += 1;
-                non_dir_nlink_fixes.insert(id, expected);
+        // Link counts require a complete namespace walk. A failed directory or
+        // inode read can hide both subdirectories and hard links anywhere in it.
+        if traversal_complete {
+            for (&dir_id, loaded) in &dir_inodes {
+                let expected = 2u32
+                    .checked_add(child_subdirs.get(&dir_id).copied().unwrap_or(0))
+                    .ok_or(Error::TooLarge)?;
+                if loaded.body.nlink != expected {
+                    report.nlink_mismatches += 1;
+                    dir_nlink_fixes.insert(dir_id, expected);
+                }
+            }
+
+            for (&id, loaded) in &non_dir_inodes {
+                let expected = incoming_links.get(&id).copied().unwrap_or(0);
+                if loaded.body.nlink != expected {
+                    report.nlink_mismatches += 1;
+                    non_dir_nlink_fixes.insert(id, expected);
+                }
             }
         }
 

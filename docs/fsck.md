@@ -25,6 +25,12 @@ Read-only consistency check (modifies nothing; exits non-zero if any issue is fo
 simultafs fsck --prefix test/ --password-file /private/password
 ```
 
+Read-only checks can abort with an ETag conflict if objects change during the
+scan. Definitive results require stopping all writers; read-only mode does not
+provide a consistent online snapshot. Without `--offline`, only expired leases
+(including the clock margin) are reported as stale. With `--offline`, all remaining
+leases are treated as leftovers, even if their expiration time has not passed.
+
 Offline repair (stop ALL mounts, mappings, uploaders, GC, and snapshot jobs first):
 
 ```sh
@@ -41,6 +47,14 @@ simultafs gc --prefix test/ --password-file /private/password --offline --delete
 - **Deterministic traversal**: Directories are walked breadth-first from the volume
   root in strict name order. When a directory is referenced twice, the first
   canonical path is kept and the duplicate reference is removed.
+- **Incomplete traversal**: If a directory payload or inode cannot be read,
+  `fsck` reports the failure and skips all link-count checks and repairs for that
+  run. Independently verified namespace and lease repairs may still proceed.
+  File index or data-pack errors alone do not prevent link-count repair when the
+  namespace traversal is complete. Resolve the reported errors and re-run `fsck`
+  to check link counts.
+- **Kind mismatches**: An entry's kind is corrected to match its authenticated
+  inode, preserving the entry and traversing any directory subtree.
 - **Data preservation**: `fsck` never deletes data packs or snapshot objects.
   Missing index pages or missing/out-of-bounds data packs are reported as
   unrepairable issues rather than silently truncating files.
