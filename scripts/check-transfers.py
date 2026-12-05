@@ -28,7 +28,8 @@ work.mkdir(parents=True, exist_ok=True)
 mount = work/'mount'
 cache = work/'cache'
 mount.mkdir(exist_ok=True)
-cache.mkdir(exist_ok=True)
+cache.mkdir(mode=0o700, exist_ok=True)
+cache.chmod(0o700)
 common = ['--password-file', str(Path(a.password_file).resolve()),
           '--prefix', 'transfer-check-'+uuid.uuid4().hex+'/']
 print('Test volume prefix:', common[-1], flush=True)

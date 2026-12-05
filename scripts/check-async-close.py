@@ -30,7 +30,8 @@ work.mkdir(parents=True, exist_ok=True)
 mount = work/'mount'
 cache = work/'cache'
 mount.mkdir(exist_ok=True)
-cache.mkdir(exist_ok=True)
+cache.mkdir(mode=0o700, exist_ok=True)
+cache.chmod(0o700)
 upstream = urllib.parse.urlsplit(os.environ['S3_ENDPOINT_URL'])
 assert upstream.scheme == 'http' and not upstream.path.strip('/'), 'local HTTP S3 endpoint required'
 known = set()

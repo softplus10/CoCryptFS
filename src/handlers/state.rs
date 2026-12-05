@@ -143,6 +143,10 @@ impl S3Filesystem {
         self.inodes.lock().unwrap().unpin(ino);
     }
 
+    pub(super) fn reparent_node(&self, id: [u8; 16], parent: INodeNo) {
+        self.inodes.lock().unwrap().reparent(id, parent);
+    }
+
     pub(super) fn open_dir_handle(
         &self,
         ino: INodeNo,
@@ -278,7 +282,10 @@ impl S3Filesystem {
                 (flags.0 & libc::O_ACCMODE == libc::O_RDWR).then_some(working.base.body.generation),
             )
         };
-        self.pin_node(ino)?;
+        if let Err(error) = self.pin_node(ino) {
+            self.inode_cache.unpin(id);
+            return Err(error);
+        }
         Ok(self
             .handles
             .lock()

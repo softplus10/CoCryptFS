@@ -123,4 +123,73 @@ impl InodeTable {
             }
         }
     }
+
+    pub fn reparent(&mut self, id: [u8; 16], parent: INodeNo) {
+        if let Some(&ino) = self.ids.get(&id)
+            && let Some(n) = self.nodes.get_mut(&ino)
+            && n.kind == inode::DIRECTORY
+        {
+            n.parent = parent.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reparent_updates_directory_parent_without_affecting_files() {
+        let mut table = InodeTable::new([1; 16], 16);
+        let dir_a = table
+            .register(
+                INodeNo(1),
+                &Entry {
+                    name: "a".into(),
+                    id: [2; 16],
+                    kind: inode::DIRECTORY,
+                },
+                true,
+            )
+            .unwrap();
+        let dir_b = table
+            .register(
+                INodeNo(1),
+                &Entry {
+                    name: "b".into(),
+                    id: [3; 16],
+                    kind: inode::DIRECTORY,
+                },
+                true,
+            )
+            .unwrap();
+        let child_dir = table
+            .register(
+                dir_a,
+                &Entry {
+                    name: "sub".into(),
+                    id: [4; 16],
+                    kind: inode::DIRECTORY,
+                },
+                true,
+            )
+            .unwrap();
+        let file = table
+            .register(
+                dir_a,
+                &Entry {
+                    name: "f".into(),
+                    id: [5; 16],
+                    kind: inode::FILE,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(table.get(child_dir).unwrap().parent, dir_a.0);
+        table.reparent([4; 16], dir_b);
+        assert_eq!(table.get(child_dir).unwrap().parent, dir_b.0);
+        // Files keep their original parent entry untouched.
+        table.reparent([5; 16], dir_b);
+        assert_eq!(table.get(file).unwrap().parent, dir_a.0);
+    }
 }

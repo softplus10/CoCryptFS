@@ -1,5 +1,5 @@
 use super::{
-    args::{KeyArgs, connection},
+    args::{KeyArgs, connection, prepare_private_cache_dir},
     clone::{components, resolve},
     password_input,
 };
@@ -178,6 +178,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
                 path,
                 cache_dir,
             } => {
+                let cache_dir = prepare_private_cache_dir(&cache_dir)?;
                 let view = volume
                     .open_snapshot(select(&volume, &snapshot).await?)
                     .await?;

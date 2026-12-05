@@ -25,7 +25,7 @@ common=['--password-file',password,'--prefix',prefix,'--chunk-size',str(a.chunk_
 subprocess.run([binary,'format',*common],check=True)
 processes={};logs=[];results=[];expected_shutdown_errors=set()
 def start(i):
-    mount=root/f'mount-{i}';cache=root/f'cache-{i}';mount.mkdir(exist_ok=True);cache.mkdir(exist_ok=True)
+    mount=root/f'mount-{i}';cache=root/f'cache-{i}';mount.mkdir(exist_ok=True);cache.mkdir(mode=0o700,exist_ok=True);cache.chmod(0o700)
     log=open(root/f'client-{i}.log','ab');logs.append(log)
     options=['--inode-poll-seconds','1','--spool-mib',str(max(4096,2*a.large_mib,2*a.parallel_mib) if a.benchmark else 4096)]+(['--allow-other'] if os.geteuid()==0 else [])
     proc=subprocess.Popen([binary,'mount',str(mount),*common,'--cache-dir',str(cache),*options],stdout=log,stderr=log)

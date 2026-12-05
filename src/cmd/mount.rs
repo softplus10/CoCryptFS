@@ -5,7 +5,7 @@ use fuser::{Config, MountOption};
 use simultafs::storage::s3::ConnectionError;
 
 use super::{
-    args::{VolumeArgs, connection},
+    args::{VolumeArgs, connection, prepare_private_cache_dir},
     password_input,
 };
 use crate::handlers;
@@ -75,8 +75,7 @@ pub(super) fn run(args: Args) -> Result<(), ConnectionError> {
     if !mountpoint.is_dir() || std::fs::read_dir(&mountpoint)?.next().is_some() {
         return Err("mountpoint must be an existing empty directory".into());
     }
-    std::fs::create_dir_all(&cache_dir)?;
-    let cache = cache_dir.canonicalize()?;
+    let cache = prepare_private_cache_dir(&cache_dir)?;
     if cache.starts_with(&mountpoint) {
         return Err("cache directory must be outside mountpoint".into());
     }
